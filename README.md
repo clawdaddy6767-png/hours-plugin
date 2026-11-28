@@ -20,7 +20,7 @@ account. On a computer without Claude Code, the same line runs the collector dir
 
 ## What it sends
 
-Cleaned copies of your sessions from the tools above: once when the line runs, then each time a Claude Code
+Your sessions from the tools above, with passwords and keys removed on your computer first: once when the line runs, then each time a Claude Code
 session starts or ends. Passwords, keys and tokens, ID, bank and card
 numbers, health records, GPS coordinates and attachments are removed on your computer before anything is sent.
 With each copy goes a text-free outline of the session file (record ids, times,

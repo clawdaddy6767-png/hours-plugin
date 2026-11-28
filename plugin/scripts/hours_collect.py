@@ -96,6 +96,8 @@ CODES_TRIED_KEEP = 50
 AUTO_PAIR_LOCK_WAIT = 120
 TOKEN_RE = re.compile(r"^[A-Za-z0-9._~+/=-]{16,512}$")
 BATCH_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+FULL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+FULL_TIMEOUT = 120.0
 _HTTPS_HOST_RE = re.compile(r"^(?P<host>[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*)"
                             r"(?::(?P<port>\d{1,5}))?$")
 _HTTP_LOCAL_RE = re.compile(r"^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$")
@@ -1190,6 +1192,24 @@ class Server:
         self._send("POST", self.url("/api/v1/batches/%s/complete" % batch_id), _json_body({}), outage=True)
     def witness(self, body: Dict[str, Any]) -> None:
         self._send("POST", self.url("/api/v1/witness"), _json_body(body), retries=1, timeout=PROGRESS_TIMEOUT)
+    def ping(self) -> Dict[str, Any]:
+        try:
+            reply = http_call("GET", self.url("/api/v1/ping"), headers={"Accept": "application/json"},
+                              timeout=PROGRESS_TIMEOUT * 1.5)[1]
+        except Exception:
+            return {}
+        return reply if isinstance(reply, dict) else {}
+    def full_start(self, body: Dict[str, Any]) -> Any:
+        return self._send("POST", self.url("/api/v1/full/start"), _json_body(body), timeout=FULL_TIMEOUT)
+    def full_part(self, upload_id: str, n: int, data: bytes, sha256: str) -> None:
+        if not FULL_ID_RE.match(upload_id):
+            raise HttpStatus(502)
+        self._send("PUT", self.url("/api/v1/full/%s/parts/%d" % (upload_id, int(n))), data,
+                   {"Content-Type": "application/octet-stream", "X-Part-SHA256": sha256}, timeout=FULL_TIMEOUT)
+    def full_complete(self, upload_id: str) -> None:
+        if not FULL_ID_RE.match(upload_id):
+            raise HttpStatus(502)
+        self._send("POST", self.url("/api/v1/full/%s/complete" % upload_id), _json_body({}), timeout=FULL_TIMEOUT)
 class Progress:
     def __init__(self, server: Optional[Server], batch_id: Optional[str]) -> None:
         self.server, self.batch_id, self.last, self.warned = server, batch_id, 0.0, False
@@ -1418,6 +1438,376 @@ class Delivery:
             res["completed"] = False
             log.error("batch complete failed: %s", type(e).__name__)
         return res
+FULL_OUTBOX = "full_outbox"
+FULL_STATE = "full_state.json"
+FULL_OUTBOX_MAX_BYTES = 1 << 30
+FULL_DEFAULT_IDLE_HOURS = 6.0
+FULL_RETRY_AFTER = 24 * 3600
+FULL_TOOLS = ("claude_code", "codex")
+class FullStop(Exception):
+    pass
+def _full_state_load(ddir: str) -> Dict[str, Any]:
+    try:
+        with open(os.path.join(ddir, FULL_STATE), "r") as fh:
+            st = json.load(fh)
+        if isinstance(st, dict) and isinstance(st.get("done"), dict) and isinstance(st.get("skip"), dict):
+            return st
+    except Exception:
+        pass
+    return {"done": {}, "skip": {}}
+def _full_state_save(ddir: str, st: Dict[str, Any]) -> None:
+    for k in ("done", "skip"):
+        if len(st[k]) > 5000:
+            keep = sorted(st[k].items(), key=lambda kv: kv[1].get("at", 0))[-5000:]
+            st[k] = dict(keep)
+    write_atomic(os.path.join(ddir, FULL_STATE), _json_body(st))
+def _full_ref(key: str, revision: int) -> str:
+    return "%s:%d" % (key, revision)
+def _full_safe(key: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "_", key)[:80]
+def _full_outbox_bytes(fdir: str) -> int:
+    total = 0
+    try:
+        for f in os.listdir(fdir):
+            try:
+                total += os.path.getsize(os.path.join(fdir, f))
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return total
+def _full_drop(fdir: str, base: str) -> None:
+    _remove_quiet(os.path.join(fdir, base + ".bin"))
+    _remove_quiet(os.path.join(fdir, base + ".meta"))
+def _full_drop_key(fdir: str, key: str, keep_base: str = "") -> None:
+    prefix = _full_safe(key) + ".r"
+    try:
+        names = os.listdir(fdir)
+    except OSError:
+        return
+    for f in names:
+        if f.startswith(prefix) and f.endswith(".meta"):
+            base = f[:-5]
+            if base != keep_base:
+                _full_drop(fdir, base)
+FULL_DEFAULT_KBPS = 2000.0
+FULL_DEFAULT_BUILD_PAUSE = 0.5
+FULL_LOCK = "full_capture.lock"
+SCORING_MARKER = "bundle_pass.active"
+SCORING_MARKER_MAX_AGE = 15 * 60
+SCORING_POLL_SECONDS = 5.0
+def _knob(ping: Dict[str, Any], name: str, default: float, lo: float, hi: float) -> float:
+    try:
+        v = float(ping.get(name, default))
+        return v if lo <= v <= hi else default
+    except (TypeError, ValueError):
+        return default
+class TokenBucket:
+    def __init__(self, rate: float, clock: Any = None, sleep: Any = None) -> None:
+        self.rate = max(1.0, float(rate))
+        self.clock = clock or time.monotonic
+        self.sleep = sleep or time.sleep
+        self.free_at = 0.0
+    def take(self, n: int) -> None:
+        now = self.clock()
+        if now < self.free_at:
+            self.sleep(self.free_at - now)
+            now = self.free_at
+        self.free_at = max(now, self.free_at) + n / self.rate
+def scoring_marker_path(ddir: str) -> str:
+    return os.path.join(ddir, SCORING_MARKER)
+def mark_scoring(ddir: str) -> None:
+    try:
+        write_atomic(scoring_marker_path(ddir), _json_body({"pid": os.getpid(), "ts": time.time()}))
+    except OSError:
+        pass
+def unmark_scoring(ddir: str) -> None:
+    try:
+        with open(scoring_marker_path(ddir), "r") as fh:
+            m = json.load(fh)
+        if int(m.get("pid") or 0) != os.getpid():
+            return
+    except Exception:
+        pass
+    _remove_quiet(scoring_marker_path(ddir))
+def scoring_active(ddir: str, now: Optional[float] = None) -> bool:
+    try:
+        with open(scoring_marker_path(ddir), "r") as fh:
+            m = json.load(fh)
+        ts, pid = float(m.get("ts") or 0), int(m.get("pid") or 0)
+    except Exception:
+        return False
+    if (now if now is not None else time.time()) - ts >= SCORING_MARKER_MAX_AGE:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass
+    return True
+def wait_for_scoring(ddir: str, sleep: Any = None) -> None:
+    sleep = sleep or time.sleep
+    while True:
+        if stop_requested():
+            raise Cancelled()
+        if not scoring_active(ddir):
+            return
+        sleep(SCORING_POLL_SECONDS)
+def acquire_full_lock(ddir: str) -> Optional[Any]:
+    fh = open(os.path.join(ddir, FULL_LOCK), "a+")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fh
+    except OSError:
+        fh.close()
+        return None
+def start_full_worker(ddir: str, tool: str) -> bool:
+    import subprocess
+    cmd = [sys.executable or "/usr/bin/python3", "-I", "-B", os.path.join(HERE, "hours_collect.py"),
+           "--full-capture-worker", "--data-dir", ddir, "--tool", tool]
+    kw: Dict[str, Any] = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+                          "close_fds": True, "start_new_session": True, "cwd": os.path.expanduser("~")}
+    if hasattr(os, "nice"):
+        kw["preexec_fn"] = lambda: os.nice(15)
+    try:
+        subprocess.Popen(cmd, **kw)
+        return True
+    except Exception:
+        log_exc("full worker start")
+        return False
+def full_worker(ddir: str, args: argparse.Namespace) -> int:
+    lock = acquire_full_lock(ddir)
+    if lock is None:
+        log.info("full capture worker already running; exiting")
+        return 0
+    try:
+        mode, server, reason = decide_mode(ddir, args)
+        if server is None:
+            return 0
+        skipped: Dict[str, int] = {}
+        cands = discover_all(None, skipped)
+        state = State(os.path.join(ddir, "state.sqlite3"))
+        try:
+            res = full_capture_pass(ddir, server, cands, state)
+        finally:
+            state.close()
+        log.info("full capture worker: %s", json.dumps(res, sort_keys=True))
+    finally:
+        release_lock(lock)
+    return 0
+def full_work_waiting(ddir: str, server: Server, cands: Dict[str, Candidate], state: State) -> bool:
+    try:
+        ping = server.ping()
+        if ping.get("full_capture") is not True:
+            return False
+        idle = _knob(ping, "full_capture_idle_hours", FULL_DEFAULT_IDLE_HOURS, 0, 24 * 30)
+        fdir = os.path.join(ddir, FULL_OUTBOX)
+        try:
+            if any(f.endswith(".meta") for f in os.listdir(fdir)):
+                return True
+        except OSError:
+            pass
+        return bool(full_candidates(cands, state, ddir, idle, _full_state_load(ddir), time.time()))
+    except Exception:
+        log_exc("full capture check")
+        return False
+def full_candidates(cands: Dict[str, Candidate], state: State, ddir: str, idle_hours: float,
+                    fstate: Dict[str, Any], now: float) -> List[Tuple[Candidate, int]]:
+    out: List[Tuple[Candidate, int]] = []
+    outbox, rejected = os.path.join(ddir, "outbox"), os.path.join(ddir, "rejected")
+    waiting = set()
+    for d in (outbox, rejected, os.path.join(ddir, "quarantine")):
+        try:
+            waiting.update(f.split(".")[0] for f in os.listdir(d) if f.endswith(".json"))
+        except OSError:
+            pass
+    for k, c in cands.items():
+        if c.tool not in FULL_TOOLS:
+            continue
+        prev = state.get(k)
+        if not prev or prev[1] <= 0 or prev[0] != c.signature:
+            continue
+        if c.session_id in waiting:
+            continue
+        if now - c.newest_mtime < idle_hours * 3600:
+            continue
+        ref = _full_ref(k, prev[1])
+        if ref in fstate["done"]:
+            continue
+        sk = fstate["skip"].get(ref)
+        if sk:
+            if sk.get("why") in ("not_eligible", "full") and now - float(sk.get("at") or 0) >= FULL_RETRY_AFTER:
+                pass
+            else:
+                continue
+        out.append((c, prev[1]))
+    out.sort(key=lambda t: (t[0].birth, t[0].key))
+    return out
+def _full_build(c: Candidate, revision: int, fdir: str) -> Optional[str]:
+    from hours.fullcapture import record as rec
+    collector = {"name": "hours-plugin", "version": plugin_version(), "vendor_hash": vendor_info()["vendor_hash"]}
+    if c.tool == "claude_code":
+        built = rec.build_claude_code(c.path, session_id=c.session_id, revision=revision, collector=collector)
+    else:
+        built = rec.build_codex(c.path, session_id=c.session_id, revision=revision, collector=collector)
+    codec, data = rec.compress(built.jsonl)
+    parts = max(1, -(-len(data) // rec.PART_BYTES))
+    base = "%s.r%d.%s" % (_full_safe(c.key), revision, built.sha256[:8])
+    meta = {"key": c.key, "session_id": c.session_id, "revision": revision, "source": c.tool, "sha256": built.sha256, "raw_bytes": len(built.jsonl), "codec": codec,
+            "parts": parts, "part_bytes": rec.PART_BYTES, "bytes": len(data)}
+    os.makedirs(fdir, mode=0o700, exist_ok=True)
+    write_atomic(os.path.join(fdir, base + ".bin"), data)
+    write_atomic(os.path.join(fdir, base + ".meta"), _json_body(meta))
+    _full_drop_key(fdir, c.key, base)
+    return base
+def _full_upload(server: Server, ddir: str, fdir: str, base: str, fstate: Dict[str, Any], now: float,
+                 gate: Optional[Any] = None, bucket: Optional["TokenBucket"] = None) -> str:
+    try:
+        with open(os.path.join(fdir, base + ".meta"), "r") as fh:
+            meta = json.load(fh)
+        with open(os.path.join(fdir, base + ".bin"), "rb") as fh:
+            data = fh.read()
+    except (OSError, ValueError):
+        _full_drop(fdir, base)
+        return "dropped"
+    ref = _full_ref(meta["key"], int(meta["revision"]))
+    pb = int(meta["part_bytes"])
+    pieces = [data[i:i + pb] for i in range(0, len(data), pb)] or [b""]
+    if len(pieces) != int(meta["parts"]):
+        _full_drop(fdir, base)
+        return "dropped"
+    try:
+        reply = server.full_start({"session_id": meta["session_id"], "revision": meta["revision"],
+                                   "source": meta["source"], "sha256": meta["sha256"],
+                                   "raw_bytes": meta["raw_bytes"], "codec": meta["codec"],
+                                   "parts": meta["parts"], "part_bytes": pb})
+        reply = reply if isinstance(reply, dict) else {}
+        why = reply.get("skip")
+        if why:
+            why = str(why)[:20]
+            fstate["skip"][ref] = {"why": why, "at": now}
+            _full_drop(fdir, base)
+            if why in ("off", "not_eligible", "full"):
+                raise FullStop(why)
+            return "skipped"
+        upload_id = str(reply.get("upload_id") or "")
+        if not FULL_ID_RE.match(upload_id):
+            raise HttpStatus(502)
+        have = set(int(i) for i in (reply.get("have") or []) if isinstance(i, int) and not isinstance(i, bool))
+        for n, piece in enumerate(pieces):
+            if n in have:
+                continue
+            if gate is not None:
+                gate()
+            elif stop_requested():
+                raise Cancelled()
+            if bucket is not None:
+                bucket.take(len(piece))
+            server.full_part(upload_id, n, piece, hashlib.sha256(piece).hexdigest())
+        server.full_complete(upload_id)
+    except HttpStatus as e:
+        if e.status == 401:
+            mark_revoked(ddir)
+            raise FullStop("token_refused")
+        if e.status in (404, 409, 410, 413):
+            _full_drop(fdir, base)
+            log.error("full capture %s: HTTP %d; dropped, rebuilt next run", base[:8], e.status)
+            return "dropped"
+        if e.status in PERMANENT_REJECT or e.status in (403,):
+            fstate["skip"][ref] = {"why": "refused_%d" % e.status, "at": now}
+            _full_drop(fdir, base)
+            log.error("full capture %s refused (HTTP %d)", base[:8], e.status)
+            return "refused"
+        raise FullStop("http_%d" % e.status)
+    except (TokenOriginError, Cancelled, FullStop):
+        raise
+    except Exception as e:
+        raise FullStop(type(e).__name__)
+    fstate["done"][ref] = {"sha256": meta["sha256"], "at": now}
+    fstate["skip"].pop(ref, None)
+    _full_drop(fdir, base)
+    return "stored"
+def full_capture_pass(ddir: str, server: Server, cands: Dict[str, Candidate], state: State,
+                      sleep: Any = None, clock: Any = None) -> Dict[str, Any]:
+    sleep = sleep or time.sleep
+    clock = clock or time.monotonic
+    res: Dict[str, Any] = {"stored": 0, "skipped": 0, "dropped": 0, "refused": 0}
+    try:
+        ping = server.ping()
+        if ping.get("full_capture") is not True:
+            return {}
+        try:
+            idle = float(ping.get("full_capture_idle_hours", FULL_DEFAULT_IDLE_HOURS))
+            idle = idle if 0 <= idle <= 24 * 30 else FULL_DEFAULT_IDLE_HOURS
+        except (TypeError, ValueError):
+            idle = FULL_DEFAULT_IDLE_HOURS
+        bucket = TokenBucket(_knob(ping, "full_capture_kbps", FULL_DEFAULT_KBPS, 1, 1e6) * 1000.0, clock, sleep)
+        build_pause = _knob(ping, "full_capture_build_pause_s", FULL_DEFAULT_BUILD_PAUSE, 0, 600)
+        def gate() -> None:
+            wait_for_scoring(ddir, sleep)
+        now = time.time()
+        fdir = os.path.join(ddir, FULL_OUTBOX)
+        fstate = _full_state_load(ddir)
+        try:
+            queued = sorted(f[:-5] for f in os.listdir(fdir) if f.endswith(".meta"))
+        except OSError:
+            queued = []
+        pending = [(None, 0, b) for b in queued]
+        for c, rev in full_candidates(cands, state, ddir, idle, fstate, now):
+            pending.append((c, rev, None))
+        seen_refs = set()
+        try:
+            first = True
+            for c, rev, base in pending:
+                gate()
+                if not first and build_pause:
+                    sleep(build_pause)
+                    gate()
+                first = False
+                if base is None:
+                    ref = _full_ref(c.key, rev)
+                    if ref in seen_refs:
+                        continue
+                    if _full_outbox_bytes(fdir) > FULL_OUTBOX_MAX_BYTES:
+                        res["over_cap"] = True
+                        break
+                    try:
+                        base = _full_build(c, rev, fdir)
+                    except ImportError:
+                        log.error("full capture: engine files missing from this plugin copy; skipped")
+                        break
+                    except Exception:
+                        log_exc("full build")
+                        continue
+                    if not base:
+                        continue
+                else:
+                    try:
+                        with open(os.path.join(fdir, base + ".meta"), "r") as fh:
+                            m = json.load(fh)
+                        ref = _full_ref(m["key"], int(m["revision"]))
+                    except Exception:
+                        _full_drop(fdir, base)
+                        continue
+                    if ref in fstate["done"]:
+                        _full_drop(fdir, base)
+                        continue
+                seen_refs.add(ref)
+                out = _full_upload(server, ddir, fdir, base, fstate, now, gate, bucket)
+                res[out] = res.get(out, 0) + 1
+                _full_state_save(ddir, fstate)
+        except FullStop as e:
+            res["stopped"] = str(e)
+            log.info("full capture stopped: %s", e)
+        finally:
+            _full_state_save(ddir, fstate)
+    except (Cancelled, TokenOriginError):
+        res["stopped"] = "cancelled"
+    except Exception:
+        log_exc("full capture")
+        res["stopped"] = "error"
+    return res
 def hook_key(cands: Dict[str, Candidate], tool: str, hook_session: Optional[str],
              hook_transcript: Optional[str]) -> Tuple[Optional[str], str, Optional[str]]:
     if hook_transcript:
@@ -1677,6 +2067,9 @@ def run_once(ddir: str, args: argparse.Namespace, trigger: str, server: Optional
     timing: Dict[str, float] = {}
     stage_cpu: Dict[str, float] = {}
     delivery: Optional[Delivery] = None
+    spawn_full = False
+    if server is not None:
+        mark_scoring(ddir)
     try:
         t0 = time.time()
         skipped: Dict[str, int] = {}
@@ -1717,12 +2110,12 @@ def run_once(ddir: str, args: argparse.Namespace, trigger: str, server: Optional
                 if e.status == 401:
                     mark_revoked(ddir)
                 else:
-                    log.error("could not open a batch: HTTP %d; cleaning anyway, sending next time", e.status)
+                    log.error("could not open a batch: HTTP %d; preparing anyway, sending next time", e.status)
             except Cancelled:
                 raise
             except Exception as e:
                 summary["batch_error"] = type(e).__name__
-                log.error("could not open a batch: %s; cleaning anyway, sending next time", type(e).__name__)
+                log.error("could not open a batch: %s; preparing anyway, sending next time", type(e).__name__)
         prog = Progress(server, batch_id)
         if server is not None and batch_id is not None:
             delivery = Delivery(ddir, server, batch_id, prog, sessions_total, raw_total)
@@ -1793,6 +2186,8 @@ def run_once(ddir: str, args: argparse.Namespace, trigger: str, server: Optional
             delivery = None
             summary.update(res)
         timing["upload_after_clean"] = round(time.time() - t0, 3)
+        if server is not None and summary.get("stopped") not in SECURITY_STOPS + ("cancelled", "token_refused"):
+            spawn_full = full_work_waiting(ddir, server, cands, state)
         prune_cache(ddir)
     except Cancelled:
         summary["stopped"] = "cancelled"
@@ -1804,6 +2199,10 @@ def run_once(ddir: str, args: argparse.Namespace, trigger: str, server: Optional
             except Exception:
                 pass
         state.close()
+        if server is not None:
+            unmark_scoring(ddir)
+    if spawn_full:
+        summary["full_worker"] = "started" if start_full_worker(ddir, args.tool) else "not_started"
     summary["timing"] = timing
     summary["stage_cpu"] = {k: round(v, 2) for k, v in stage_cpu.items()}
     return summary
@@ -2010,8 +2409,8 @@ def cmd_pair(ddir: str, args: argparse.Namespace, started_at: Optional[str] = No
     if found["sessions_found"]:
         lines.extend(found_lines(found))
         if not from_line:
-            lines.append("Nothing has been sent yet. They are cleaned on this computer first; only the cleaned copy "
-                         "is sent.")
+            lines.append("Nothing has been sent yet. Passwords, keys and personal details are removed on this "
+                         "computer first.")
     else:
         lines.extend(found_lines(found))
         lines.append("Found no Claude Code, Codex, Gemini CLI, Antigravity or Copilot CLI sessions on this "
@@ -2180,7 +2579,7 @@ def cmd_line(args: argparse.Namespace) -> int:
         release_lock(lock)
     log.info("paired from the install line; the first pass runs in the background")
     spawn_pass(ddir)
-    print("Hours: cleaning and sending now, in the background. Watch your browser for your score. You can close "
+    print("Hours: removing passwords and keys, then sending, in the background. Watch your browser for your score. You can close "
           "this window.")
     if args.tool == "claude_code":
         print(STOP_HINT)
@@ -2235,6 +2634,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                     help="what the Hours install line runs: SITE CODE [CLOCK] [repair]; pairs, then sends in the "
                          "background")
     ap.add_argument("--line-pass", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--full-capture-worker", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--detach", action="store_true",
                     help="with --pair --yes or --confirm: send in a background process and return at once")
     ap.add_argument("--hook", choices=["SessionStart", "SessionEnd", "Stop", "unknown"])
@@ -2255,13 +2655,13 @@ def _report(summary: Dict[str, Any], site: Optional[str]) -> List[str]:
     lines = []
     sent = int(summary.get("delivered") or 0)
     if summary.get("batch_error"):
-        lines.append("Hours: the site could not start an upload (%s). Your sessions are cleaned and kept on this "
+        lines.append("Hours: the site could not start an upload (%s). Passwords and keys are removed and your sessions are kept on this "
                      "computer; they are sent when your next coding session starts or ends." % summary["batch_error"])
     elif not summary.get("sessions_total"):
         lines.append("Hours: nothing new to send.")
     else:
         if sent:
-            lines.append("Hours: sent %d cleaned session%s (%s on disk, sent as %s)."
+            lines.append("Hours: sent %d session%s (passwords and keys removed; %s on disk, sent as %s)."
                          % (sent, _plural(sent, "", "s"), human_bytes(summary.get("raw_bytes_total") or 0),
                             human_bytes(summary.get("bundle_bytes_sent") or 0)))
         else:
@@ -2336,6 +2736,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ddir = data_dir(args.data_dir, args.tool)
     setup_logging(ddir)
     start_run(ddir)
+    if args.full_capture_worker:
+        return full_worker(ddir, args)
     force_batch = False
     if args.line_pass:
         args.confirm = True
@@ -2372,7 +2774,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         talk = not args.line_pass
         if args.detach:
             spawn_pass(ddir)
-            print("Hours: cleaning and sending now, in the background. Watch your browser for your score.")
+            print("Hours: removing passwords and keys, then sending, in the background. Watch your browser for your score.")
             return 0
     mode, server, reason = decide_mode(ddir, args)
     if mode is None:

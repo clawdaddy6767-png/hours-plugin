@@ -1,0 +1,234 @@
+from __future__ import annotations
+import gzip
+import hashlib
+import io
+import json
+import os
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
+from . import health_raw
+from .outcome import Outcome
+from .scrub import PROFILE as SCRUB_PROFILE, FullScrubber
+FORMAT = 1
+PART_BYTES = 4 * 1024 * 1024
+ZSTD_LEVEL = 9
+GZIP_LEVEL = 6
+def dumps(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+@dataclass
+class Built:
+    jsonl: bytes
+    sha256: str
+    source_bytes: int
+    lines: int
+    removed_segments: int
+    scrub: Dict[str, int] = field(default_factory=dict)
+    files: List[Dict[str, Any]] = field(default_factory=list)
+    outcome: Dict[str, Any] = field(default_factory=dict)
+def claude_code_files(main_path: str) -> List[Tuple[str, str, str]]:
+    out = [("main.jsonl", "main", main_path)]
+    side = main_path[:-len(".jsonl")] if main_path.endswith(".jsonl") else main_path + ".d"
+    if os.path.isdir(side):
+        found: List[Tuple[str, str, str]] = []
+        for dp, dn, fn in os.walk(side):
+            dn.sort()
+            for f in sorted(fn):
+                if not (f.endswith(".jsonl") or f.endswith(".json")):
+                    continue
+                p = os.path.join(dp, f)
+                rel = os.path.relpath(p, side).replace(os.sep, "/")
+                role = "meta" if f.endswith(".json") else ("workflow" if "/workflows/" in "/" + rel else "subagent")
+                found.append((rel, role, p))
+        out += found
+    return out
+def _lines(path: str) -> Iterator[Tuple[Any, int]]:
+    if path.endswith(".zst"):
+        data = decompress("zstd", open(path, "rb").read())
+        stream: Iterable[bytes] = io.BytesIO(data)
+    else:
+        stream = open(path, "rb")
+    try:
+        for raw in stream:
+            n = len(raw)
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                yield json.loads(line.decode("utf-8", "replace")), n
+            except ValueError:
+                yield {"hours_unparsed": line.decode("utf-8", "replace")}, n
+    finally:
+        if hasattr(stream, "close"):
+            stream.close()
+def _whole_json(path: str) -> Tuple[Any, int]:
+    data = open(path, "rb").read()
+    try:
+        return json.loads(data.decode("utf-8", "replace")), len(data)
+    except ValueError:
+        return {"hours_unparsed": data.decode("utf-8", "replace")}, len(data)
+def _header(source: str, session_id: str, revision: int, collector: Dict[str, Any], captured_at: Optional[str],
+            files: List[Dict[str, Any]], outcome: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    h = {"hours_full": FORMAT, "source": source, "session_id": session_id, "revision": int(revision),
+         "captured_at": captured_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+         "collector": collector, "scrubber": SCRUB_PROFILE, "health": health_raw.VERSION, "files": files}
+    if outcome is not None:
+        h["outcome"] = outcome
+    return h
+def _finish(header: Dict[str, Any], body: List[str], source_bytes: int, removed: int, sc: FullScrubber) -> Built:
+    text = dumps(header) + "\n" + "".join(line + "\n" for line in body)
+    data = text.encode("utf-8")
+    return Built(jsonl=data, sha256=hashlib.sha256(data).hexdigest(), source_bytes=source_bytes,
+                 lines=1 + len(body), removed_segments=removed, scrub=sc.snapshot(), files=header["files"],
+                 outcome=header.get("outcome") or {})
+def build_claude_code(main_path: str, *, session_id: str, revision: int, collector: Dict[str, Any],
+                      captured_at: Optional[str] = None, source: str = "claude_code",
+                      scrubber: Optional[FullScrubber] = None) -> Built:
+    sc = scrubber or FullScrubber()
+    oc = Outcome("claude_code")
+    files: List[Dict[str, Any]] = []
+    body: List[str] = []
+    total = removed = 0
+    for rel, role, path in claude_code_files(main_path):
+        body.append(dumps({"hours_file": rel, "role": role}))
+        n = 0
+        if role == "meta":
+            obj, size = _whole_json(path)
+            total += size
+            body.append(dumps(sc.scrub_tree(obj)))
+            n = 1
+        else:
+            seg = health_raw.Segmenter("claude_code")
+            main = role == "main"
+            for rec, size in _lines(path):
+                total += size
+                for keep in seg.feed(sc.scrub_tree(rec)):
+                    oc.feed(keep, main=main)
+                    body.append(dumps(keep))
+                    n += 1
+            for keep in seg.close():
+                oc.feed(keep, main=main)
+                body.append(dumps(keep))
+                n += 1
+            removed += seg.removed
+        files.append({"path": rel, "role": role, "lines": n})
+    return _finish(_header(source, session_id, revision, collector, captured_at, files, oc.result()), body, total,
+                   removed, sc)
+def build_codex(path: str, *, session_id: str, revision: int, collector: Dict[str, Any],
+                captured_at: Optional[str] = None, scrubber: Optional[FullScrubber] = None) -> Built:
+    sc = scrubber or FullScrubber()
+    body = [dumps({"hours_file": "rollout.jsonl", "role": "main"})]
+    seg = health_raw.Segmenter("codex")
+    oc = Outcome("codex")
+    total = n = 0
+    for rec, size in _lines(path):
+        total += size
+        for keep in seg.feed(sc.scrub_tree(rec)):
+            oc.feed(keep)
+            body.append(dumps(keep))
+            n += 1
+    for keep in seg.close():
+        oc.feed(keep)
+        body.append(dumps(keep))
+        n += 1
+    files = [{"path": "rollout.jsonl", "role": "main", "lines": n}]
+    return _finish(_header("codex", session_id, revision, collector, captured_at, files, oc.result()), body, total,
+                   seg.removed, sc)
+def _chat_messages(conv: Dict[str, Any]) -> Tuple[str, List[Any]]:
+    if isinstance(conv.get("chat_messages"), list):
+        return "chat_messages", conv["chat_messages"]
+    if isinstance(conv.get("mapping"), dict):
+        nodes = [n for n in conv["mapping"].values() if isinstance(n, dict) and isinstance(n.get("message"), dict)]
+        nodes.sort(key=lambda n: (n["message"].get("create_time") or 0))
+        return "mapping", nodes
+    return "", []
+def remove_chat_health(obj: Dict[str, Any]) -> int:
+    kind, msgs = _chat_messages(obj)
+    if not kind:
+        return 0
+    seg = health_raw.Segmenter("chat")
+    items = [m["message"] if kind == "mapping" else m for m in msgs]
+    kept_ids = set()
+    for it in items:
+        for k in seg.feed(it):
+            kept_ids.add(id(k))
+    for k in seg.close():
+        kept_ids.add(id(k))
+    if seg.removed:
+        if kind == "chat_messages":
+            obj["chat_messages"] = _collapse(list(msgs), kept_ids)
+        else:
+            for node in msgs:
+                if id(node["message"]) not in kept_ids:
+                    node["message"] = dict(health_raw.REMOVED)
+    return seg.removed
+def build_conversation(conv: Dict[str, Any], *, source: str, session_id: str, revision: int = 1,
+                       collector: Dict[str, Any], captured_at: Optional[str] = None,
+                       scrubber: Optional[FullScrubber] = None) -> Built:
+    sc = scrubber or FullScrubber()
+    obj = sc.scrub_tree(conv)
+    raw = len(dumps(conv).encode("utf-8"))
+    removed = remove_chat_health(obj)
+    body = [dumps({"hours_file": "conversation.json", "role": "main"}), dumps(obj)]
+    files = [{"path": "conversation.json", "role": "main", "lines": 1}]
+    return _finish(_header(source, session_id, revision, collector, captured_at, files), body, raw, removed, sc)
+def _collapse(msgs: List[Any], kept_ids: set) -> List[Any]:
+    out: List[Any] = []
+    for m in msgs:
+        if id(m) in kept_ids:
+            out.append(m)
+        elif not out or out[-1] != health_raw.REMOVED:
+            out.append(dict(health_raw.REMOVED))
+    return out
+def pack_lines(*, source: str, session_id: str, revision: int, collector: Dict[str, Any],
+               main_path: Optional[str] = None, conv: Optional[Dict[str, Any]] = None) -> Iterator[bytes]:
+    if conv is not None:
+        files = [{"path": "conversation.json", "role": "main", "lines": 1}]
+    else:
+        found = claude_code_files(main_path or "")
+        files = [{"path": rel, "role": role, "lines": None} for rel, role, _p in found]
+    head = _header(source, session_id, revision, collector, None, files)
+    head["scrubber"], head["health"] = "none", "none"
+    yield (dumps(head) + "\n").encode("utf-8")
+    if conv is not None:
+        yield (dumps({"hours_file": "conversation.json", "role": "main"}) + "\n").encode("utf-8")
+        yield (dumps(conv) + "\n").encode("utf-8")
+        return
+    for rel, role, path in claude_code_files(main_path or ""):
+        yield (dumps({"hours_file": rel, "role": role}) + "\n").encode("utf-8")
+        if role == "meta":
+            obj, _n = _whole_json(path)
+            yield (dumps(obj) + "\n").encode("utf-8")
+            continue
+        stream = io.BytesIO(decompress("zstd", open(path, "rb").read())) if path.endswith(".zst") else open(path, "rb")
+        try:
+            for raw in stream:
+                line = raw.strip()
+                if line:
+                    yield line + b"\n"
+        finally:
+            stream.close()
+def have_zstd() -> bool:
+    try:
+        import zstandard
+        return True
+    except ImportError:
+        return False
+def compress(data: bytes, prefer: str = "zstd") -> Tuple[str, bytes]:
+    if prefer == "zstd" and have_zstd():
+        import zstandard
+        return "zstd", zstandard.ZstdCompressor(level=ZSTD_LEVEL).compress(data)
+    return "gzip", gzip.compress(data, compresslevel=GZIP_LEVEL, mtime=0)
+def decompress(codec: str, data: bytes) -> bytes:
+    if codec == "gzip":
+        return gzip.decompress(data)
+    if codec == "zstd":
+        try:
+            import zstandard
+            return zstandard.ZstdDecompressor().decompressobj().decompress(data)
+        except ImportError:
+            from ..parsers import _zstd
+            return _zstd.decompress(data)
+    raise ValueError("unknown codec")
+def split(data: bytes, part_bytes: int = PART_BYTES) -> List[bytes]:
+    return [data[i:i + part_bytes] for i in range(0, len(data), part_bytes)] or [b""]
