@@ -1739,6 +1739,7 @@ FULL_STATE = "full_state.json"
 FULL_OUTBOX_MAX_BYTES = 1 << 30
 FULL_DEFAULT_IDLE_HOURS = 6.0
 FULL_RETRY_AFTER = 24 * 3600
+FULL_RETRY_WHY = ("not_eligible", "full", "too_large")
 FULL_TOOLS = ("claude_code", "codex")
 FULL_REV_BASE = 100000
 LOCAL_MAX_FILES = 20000
@@ -1941,7 +1942,7 @@ def full_candidates(cands: Dict[str, Candidate], state: State, ddir: str, idle_h
             continue
         sk = fstate["skip"].get(ref)
         if sk:
-            if sk.get("why") in ("not_eligible", "full") and now - float(sk.get("at") or 0) >= FULL_RETRY_AFTER:
+            if sk.get("why") in FULL_RETRY_WHY and now - float(sk.get("at") or 0) >= FULL_RETRY_AFTER:
                 pass
             else:
                 continue
@@ -2131,7 +2132,7 @@ def local_pending(category: str, fstate: Dict[str, Any], now: float, idle_hours:
     st = (fstate.get("local") or {}).get(category) or {}
     if st.get("sig") == sig:
         sk = fstate["skip"].get(_full_ref(category, int(st.get("rev") or 0)))
-        if not (sk and sk.get("why") in ("not_eligible", "full") and now - float(sk.get("at") or 0) >= FULL_RETRY_AFTER):
+        if not (sk and sk.get("why") in FULL_RETRY_WHY and now - float(sk.get("at") or 0) >= FULL_RETRY_AFTER):
             return None
     return entries, sig
 def _full_build_local(category: str, entries: List[Tuple[str, str, Any]], sig: str, fdir: str,
@@ -2196,7 +2197,12 @@ def _full_upload(server: Server, ddir: str, fdir: str, base: str, fstate: Dict[s
         if e.status == 401:
             mark_revoked(ddir)
             raise FullStop("token_refused")
-        if e.status in (404, 409, 410, 413):
+        if e.status == 413:
+            fstate["skip"][ref] = {"why": "too_large", "at": now}
+            _full_drop(fdir, base)
+            log.error("full capture %s: HTTP 413; asked again after a day", base[:8])
+            return "dropped"
+        if e.status in (404, 409, 410):
             _full_drop(fdir, base)
             log.error("full capture %s: HTTP %d; dropped, rebuilt next run", base[:8], e.status)
             return "dropped"
