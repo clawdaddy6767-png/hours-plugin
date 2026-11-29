@@ -1253,6 +1253,8 @@ class Server:
         self._send("POST", self.url("/api/v1/batches/%s/complete" % batch_id), _json_body({}), outage=True)
     def witness(self, body: Dict[str, Any]) -> None:
         self._send("POST", self.url("/api/v1/witness"), _json_body(body), retries=1, timeout=PROGRESS_TIMEOUT)
+    def run_report(self, body: Dict[str, Any]) -> None:
+        self._send("POST", self.url("/api/v1/runs/report"), _json_body(body), retries=0, timeout=PROGRESS_TIMEOUT)
     def ping(self) -> Dict[str, Any]:
         try:
             reply = http_call("GET", self.url("/api/v1/ping"), headers={"Accept": "application/json"},
@@ -3236,6 +3238,61 @@ def _report(summary: Dict[str, Any], site: Optional[str]) -> List[str]:
     return lines
 PASS_FILE = "pass_started"
 COALESCE_HOOKS = ("SessionStart", "Stop")
+RUN_MARK = "run_unfinished.json"
+REPORT_SKIPS = ("skipped_icloud", "skipped_compressed", "skipped_empty", "quarantined")
+REPORT_FAILS = {"errors": "clean_error", "failed": "send_failed", "rejected": "rejected",
+                "not_accepted": "not_accepted", "demo_only": "demo_only"}
+_CODE_RE = re.compile(r"^[a-z0-9_]{1,40}$")
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+def _code(v: Any) -> Optional[str]:
+    s = re.sub(r"[^a-z0-9_]+", "_", str(v or "").strip().lower()).strip("_")[:40]
+    return s if _CODE_RE.match(s) else None
+def _count(v: Any) -> int:
+    return int(v) if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 10_000_000 else 0
+def run_report_body(summary: Dict[str, Any], started: float, finished: float) -> Dict[str, Any]:
+    skipped = {k: _count(summary.get(k)) for k in REPORT_SKIPS if _count(summary.get(k))}
+    failed = {code: _count(summary.get(k)) for k, code in REPORT_FAILS.items() if _count(summary.get(k))}
+    be = _code(summary.get("batch_error"))
+    if be:
+        failed["batch_" + be if not be.startswith("batch") else be] = 1
+    body: Dict[str, Any] = {
+        "found": _count(summary.get("sessions_total")) or _count(summary.get("candidates")),
+        "sent": _count(summary.get("delivered")), "stored": _count(summary.get("delivered")), "duplicates": 0,
+        "skipped": skipped, "failed": failed, "stop": _code(summary.get("stopped")),
+        "started_at": round(float(started), 3), "finished_at": round(float(finished), 3)}
+    bid = summary.get("batch_id")
+    if isinstance(bid, str) and _UUID_RE.match(bid):
+        body["batch_id"] = bid
+    return body
+def mark_run_unfinished(ddir: str, started: float) -> None:
+    try:
+        write_atomic(os.path.join(ddir, RUN_MARK), _json_body({"started_at": round(float(started), 3)}))
+    except OSError:
+        pass
+def take_unfinished_run(ddir: str) -> Optional[float]:
+    path = os.path.join(ddir, RUN_MARK)
+    try:
+        with open(path, "rb") as fh:
+            data = json.loads(fh.read(4096).decode("utf-8") or "{}")
+        os.remove(path)
+    except (OSError, ValueError):
+        return None
+    t = data.get("started_at") if isinstance(data, dict) else None
+    return float(t) if isinstance(t, (int, float)) and not isinstance(t, bool) and 0 < t < 4e9 else None
+def send_run_report(server: Optional[Server], body: Dict[str, Any]) -> bool:
+    if server is None:
+        return False
+    try:
+        server.run_report(body)
+        return True
+    except Exception as exc:
+        log.info("run report not sent (%s)", type(exc).__name__)
+        return False
+def report_killed_run(server: Optional[Server], started: Optional[float]) -> bool:
+    if started is None:
+        return False
+    return send_run_report(server, {"found": 0, "sent": 0, "stored": 0, "duplicates": 0, "skipped": {},
+                                    "failed": {}, "stop": "killed", "started_at": round(started, 3)})
 def mark_pass_started(ddir: str) -> None:
     path = os.path.join(ddir, PASS_FILE)
     try:
@@ -3351,9 +3408,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     mark_pass_started(ddir)
     try:
         t0 = time.time()
+        report_killed_run(server, take_unfinished_run(ddir))
+        mark_run_unfinished(ddir, t0)
         summary = run_once(ddir, args, trigger, server, force_batch=force_batch)
         summary["seconds"] = round(time.time() - t0, 2)
         log.info("run %s: %s", trigger, json.dumps(summary, sort_keys=True))
+        if send_run_report(server, run_report_body(summary, t0, time.time())) or server is None:
+            take_unfinished_run(ddir)
         if talk:
             for line in _report(summary, server.origin if server else None):
                 print(line)

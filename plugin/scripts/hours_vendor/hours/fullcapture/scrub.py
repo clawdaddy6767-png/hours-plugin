@@ -1,5 +1,6 @@
 from __future__ import annotations
 import re
+import sys
 from typing import Any, Dict, List, Optional
 from ..grader import privacy as _p
 PROFILE = "full-1"
@@ -20,8 +21,9 @@ _KEY_SEGS = frozenset({
 })
 _URL_PRE = frozenset({"database", "db", "redis", "mongo", "postgres", "mysql", "sentry"})
 _CAMEL = re.compile(r"([a-z0-9])([A-Z])")
+_NAME_REST = r"[A-Za-z0-9_.\-]{0,60}" + ("+" if sys.version_info >= (3, 11) else "")
 ENV_RE = re.compile(
-    r"""(?<![\w$])(?P<name>[A-Za-z_][A-Za-z0-9_.\-]{0,60})(?:\\?["'`])?[ \t]*(?::=|:|=)[ \t]*"""
+    r"""(?<![\w$])(?P<name>[A-Za-z_]""" + _NAME_REST + r""")(?:\\?["'`])?[ \t]*(?::=|:|=)[ \t]*"""
     r"""(?P<pfx>(?:Bearer|Basic|Token)[ \t]+)?"""
     r"""(?:(?P<q>\\?["'`])(?P<qv>[^\s"'`\\]{6,256})|(?P<bv>[^\s"'`,;()\[\]{}<>\\]{6,256}))""")
 _STOP_VALUES = frozenset({
@@ -117,7 +119,7 @@ class FullScrubber(_p.Scrubber):
             if kind == "PRIVATE_KEY":
                 continue
             req = _p._REQUIRES.get(kind)
-            if req and not any(r in text for r in req):
+            if req and not _p.has_any(text, req):
                 continue
             text = self._provider_sub(text, kind, pat)
         if "://" in text:
@@ -128,7 +130,7 @@ class FullScrubber(_p.Scrubber):
             text = self._entropy(text)
         if "-" in text:
             text = _SSN_RE.sub(self._ssn, text)
-        if len(text) >= 13 and any(c.isdigit() for c in text):
+        if len(text) >= 13 and _p.has_digit(text):
             text = _p.PII_PATTERNS[1][1].sub(self._card, text)
         return self._tier_a(text)
     def _provider_sub(self, text: str, kind: str, pat: "re.Pattern") -> str:
@@ -152,14 +154,14 @@ class FullScrubber(_p.Scrubber):
         return self._hit("pii", "CARD", raw)
     def _env(self, text: str) -> str:
         low = text.lower()
-        if any(k in low for k in ("cookie",)):
+        if "cookie" in low:
             def cookie(m: "re.Match") -> str:
                 if _p.PLACEHOLDER_RE.search(m.group(2)) and len(_p.PLACEHOLDER_RE.sub("", m.group(2))) < 6:
                     return m.group(0)
                 self._count("cookie")
                 return m.group(1) + self._hit("labeled", "SECRET", m.group(2))
             text = _COOKIE_RE.sub(cookie, text)
-        if not any(k in low for k in ("key", "secret", "token", "pass", "pwd", "auth", "cred", "private", "dsn",
+        if not _p.has_any(low, ("key", "secret", "token", "pass", "pwd", "auth", "cred", "private", "dsn",
                                       "cookie", "database_url", "db_url", "databaseurl")):
             return text
         def rep(m: "re.Match") -> str:

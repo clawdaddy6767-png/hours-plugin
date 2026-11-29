@@ -1,6 +1,13 @@
 from __future__ import annotations
 import re
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
+_ASCII_DIGIT = re.compile(r"[0-9]")
+def has_digit(text: str) -> bool:
+    if text.isascii():
+        return _ASCII_DIGIT.search(text) is not None
+    return any(map(str.isdigit, text))
+def has_any(text: str, keys: Iterable[str]) -> bool:
+    return any(map(text.__contains__, keys))
 SECRET_PATTERNS: List[Tuple[str, re.Pattern]] = [
     ("AWS_KEY", re.compile(r"\b(AKIA|ASIA)[0-9A-Z]{16}\b")),
     ("GITHUB_TOKEN", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b")),
@@ -93,7 +100,7 @@ _LABELED: List[Tuple[str, Optional[str], re.Pattern, Callable[[str], bool], Call
 def _digits(v: str) -> int:
     return sum(c.isdigit() for c in v)
 def _any(*keys: str) -> Callable[[str], bool]:
-    return lambda low: any(k in low for k in keys)
+    return lambda low: has_any(low, keys)
 def _lab(kind: str, rule: Optional[str], label: str, value: str, ok: Callable[[str], bool],
          gate: Callable[[str], bool]) -> None:
     _LABELED.append((kind, rule, re.compile(r"(?i)\b(?:" + label + r")" + _GAP + r"(?P<v>" + value + r")"), ok, gate))
@@ -130,10 +137,10 @@ _lab("RESTRICTED", None, r"mrn|medical[ \t]+record" + _NUM + r"|patient[ \t]*(?:
      + r"|(?:health|medical|dental|vision|insurance)(?:[ \t]+(?:insurance|plan))?[ \t]*(?:member|subscriber|policy|group|id)"
      + _NUM + r"|health[ \t]*plan" + _NUM + r"|rx[ \t]*(?:bin|pcn|group)",
      r"[A-Za-z0-9](?:[A-Za-z0-9-]{2,20})[A-Za-z0-9](?![A-Za-z0-9-])", lambda v: _digits(v) >= 3,
-     lambda low: (any(k in low for k in ("mrn", "medical record", "patient", "chart n", "chart #", "chart#",
-                                         "medicare", "medicaid", "mbi", "health plan", "healthplan", "rx bin", "rxbin",
-                                         "rx pcn", "rxpcn", "rx group", "rxgroup"))
-                  or (any(k in low for k in _HEALTH_PREFIX) and any(k in low for k in _HEALTH_SUFFIX))))
+     lambda low: (has_any(low, ("mrn", "medical record", "patient", "chart n", "chart #", "chart#",
+                                "medicare", "medicaid", "mbi", "health plan", "healthplan", "rx bin", "rxbin",
+                                "rx pcn", "rxpcn", "rx group", "rxgroup"))
+                  or (has_any(low, _HEALTH_PREFIX) and has_any(low, _HEALTH_SUFFIX))))
 _A = "AC-HJKMNP-RT-Y"
 MBI_RE = re.compile(r"[1-9][" + _A + r"][" + _A + r"0-9]\d-?[" + _A + r"][" + _A + r"0-9]\d-?[" + _A
                     + r"]{2}\d{2}(?![A-Za-z0-9-])")
@@ -319,7 +326,7 @@ class Scrubber:
             text = B64_BLOB_RE.sub(lambda m: self._tier("ATTACHMENT", m.group(0)), text)
         for kind, pat in SECRET_PATTERNS:
             req = _REQUIRES.get(kind)
-            if req and not any(r in text for r in req):
+            if req and not has_any(text, req):
                 continue
             if kind == "PASSWORD":
                 text = pat.sub(lambda m: f"{m.group(1)}: {self._hit('labeled', 'SECRET', m.group(2))}", text)
@@ -335,7 +342,7 @@ class Scrubber:
                                 if _looks_secret(m.group(0), strict=True) else m.group(0), text)
         for kind, pat in PII_PATTERNS:
             req = _REQUIRES.get(kind)
-            if req and not any(r in text for r in req):
+            if req and not has_any(text, req):
                 continue
             if kind == "CARD":
                 text = pat.sub(lambda m: self._hit("pii", "CARD", m.group(0)) if _luhn(m.group(0)) else m.group(0),
@@ -358,8 +365,8 @@ class Scrubber:
             text = pat.sub(rep, text)
         if "mcp__" in text:
             text = HEALTH_TOOL_RE.sub(lambda m: self._tier("RESTRICTED", m.group(0).lower()), text)
-        if any(c.isdigit() for c in text):
-            if _LAB_GATE.search(text) or any(k in low for k in _LAB_GATE_WORDS):
+        if has_digit(text):
+            if _LAB_GATE.search(text) or has_any(low, _LAB_GATE_WORDS):
                 for s, e in reversed(_health_record_spans(text)):
                     text = text[:s] + self._tier("RESTRICTED", text[s:e]) + text[e:]
             text = MBI_RE.sub(lambda m: self._tier("RESTRICTED", m.group(0).replace("-", ""))
