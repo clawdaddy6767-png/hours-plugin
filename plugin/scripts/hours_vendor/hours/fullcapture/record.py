@@ -134,6 +134,33 @@ def build_codex(path: str, *, session_id: str, revision: int, collector: Dict[st
     files = [{"path": "rollout.jsonl", "role": "main", "lines": n}]
     return _finish(_header("codex", session_id, revision, collector, captured_at, files, oc.result()), body, total,
                    seg.removed, sc)
+HISTORY_SOURCE = "claude_code_history"
+def build_history(path: str, *, session_id: str, revision: int, collector: Dict[str, Any],
+                  captured_at: Optional[str] = None, scrubber: Optional[FullScrubber] = None) -> Built:
+    sc = scrubber or FullScrubber()
+    body = [dumps({"hours_file": "history.jsonl", "role": "history"})]
+    seg = health_raw.Segmenter("history")
+    total = n = 0
+    first = last = None
+    for rec, size in _lines(path):
+        total += size
+        ts = rec.get("timestamp") if isinstance(rec, dict) else None
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+            first = ts if first is None else min(first, ts)
+            last = ts if last is None else max(last, ts)
+        for keep in seg.feed(sc.scrub_tree(rec)):
+            body.append(dumps(keep))
+            n += 1
+    for keep in seg.close():
+        body.append(dumps(keep))
+        n += 1
+    files = [{"path": "history.jsonl", "role": "history", "lines": n}]
+    def iso(ms: Optional[float]) -> Optional[str]:
+        return (datetime.fromtimestamp(ms / 1000.0, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                if ms is not None else None)
+    outcome = {"version": "history-1", "lines": n, "first_at": iso(first), "last_at": iso(last)}
+    return _finish(_header(HISTORY_SOURCE, session_id, revision, collector, captured_at, files, outcome), body,
+                   total, seg.removed, sc)
 def _chat_messages(conv: Dict[str, Any]) -> Tuple[str, List[Any]]:
     if isinstance(conv.get("chat_messages"), list):
         return "chat_messages", conv["chat_messages"]

@@ -1199,6 +1199,8 @@ class Server:
         except Exception:
             return {}
         return reply if isinstance(reply, dict) else {}
+    def cc_history(self, body: Dict[str, Any]) -> None:
+        self._send("POST", self.url("/api/v1/devices/history"), _json_body(body), retries=0, timeout=PROGRESS_TIMEOUT)
     def full_start(self, body: Dict[str, Any]) -> Any:
         return self._send("POST", self.url("/api/v1/full/start"), _json_body(body), timeout=FULL_TIMEOUT)
     def full_part(self, upload_id: str, n: int, data: bytes, sha256: str) -> None:
@@ -1243,6 +1245,204 @@ class Progress:
                 log.warning("progress post failed (%s); continuing", type(e).__name__)
         finally:
             self.send_lock.release()
+CC_HISTORY_SENT = "cc_history_sent.json"
+CC_HISTORY_RESEND = 7 * 24 * 3600
+CC_CONFIG_MAX_BYTES = 64 << 20
+CC_HISTORY_MAX_BYTES = 256 << 20
+CC_HISTORY_MAX_DAYS = 4000
+CC_DESKTOP_MAX_FILES = 50000
+CC_DESKTOP_FILE_BYTES = 8 << 20
+def claude_config_dir() -> str:
+    return os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
+def history_path() -> str:
+    return os.path.join(claude_config_dir(), "history.jsonl")
+def _claude_json_paths() -> List[str]:
+    out: List[str] = []
+    seen = set()
+    for p in (os.path.join(os.path.expanduser("~"), ".claude.json"), os.path.join(claude_config_dir(), ".claude.json")):
+        try:
+            rp = os.path.realpath(p)
+        except OSError:
+            continue
+        if rp not in seen and os.path.isfile(p):
+            seen.add(rp)
+            out.append(p)
+    return out
+def _cowork_json_paths() -> List[str]:
+    import glob
+    bases = [os.path.expanduser("~/Library/Application Support/Claude")]
+    if os.environ.get("APPDATA"):
+        bases.append(os.path.join(os.environ["APPDATA"], "Claude"))
+    out: List[str] = []
+    for b in bases:
+        out += sorted(glob.glob(os.path.join(glob.escape(b), "local-agent-mode-sessions", "*", "*", ".claude.json")))
+    return out[:50]
+def _desktop_index_paths() -> List[str]:
+    import glob
+    bases = [os.path.expanduser("~/Library/Application Support/Claude")]
+    if os.environ.get("APPDATA"):
+        bases.append(os.path.join(os.environ["APPDATA"], "Claude"))
+    out: List[str] = []
+    for b in bases:
+        out += sorted(glob.glob(os.path.join(glob.escape(b), "claude-code-sessions", "*", "*", "local_*.json")))
+    return out[:CC_DESKTOP_MAX_FILES]
+def _ms(v: Any) -> Optional[float]:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 1e11 else None
+def desktop_days(paths: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
+    days: Dict[str, Dict[str, int]] = {}
+    first = last = None
+    n = 0
+    for p in (_desktop_index_paths() if paths is None else paths):
+        try:
+            if os.path.getsize(p) > CC_DESKTOP_FILE_BYTES:
+                continue
+            with open(p, "r", encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        created, active, turns = _ms(doc.get("createdAt")), _ms(doc.get("lastActivityAt")), doc.get("completedTurns")
+        del doc
+        if created is None:
+            continue
+        active = active if active is not None and active >= created else created
+        turns = turns if isinstance(turns, int) and not isinstance(turns, bool) and 0 <= turns <= 1_000_000 else 0
+        n += 1
+        first = created if first is None else min(first, created)
+        last = active if last is None else max(last, active)
+        c = days.setdefault(to_pt(created / 1000.0).date().isoformat(), {})
+        c["started"] = c.get("started", 0) + 1
+        c["turns"] = c.get("turns", 0) + turns
+        e = days.setdefault(to_pt(active / 1000.0).date().isoformat(), {})
+        e["ended"] = e.get("ended", 0) + 1
+    if not n:
+        return None
+    keep = sorted(days)[-CC_HISTORY_MAX_DAYS:]
+    def iso(t: float) -> str:
+        return _dt.datetime.fromtimestamp(t / 1000.0, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    return {"days": {d: dict(sorted(days[d].items())) for d in keep}, "first_at": iso(first), "last_at": iso(last),
+            "sessions": n}
+def _two_fields(path: str) -> Tuple[Optional[str], Optional[int]]:
+    try:
+        if os.path.getsize(path) > CC_CONFIG_MAX_BYTES:
+            return None, None
+        with open(path, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(doc, dict):
+        return None, None
+    fs, ns = doc.get("firstStartTime"), doc.get("numStartups")
+    del doc
+    fs = fs if isinstance(fs, str) and 0 < len(fs) <= 40 else None
+    ns = ns if isinstance(ns, int) and not isinstance(ns, bool) and 0 <= ns <= 1_000_000 else None
+    return fs, ns
+def _earliest(values: Iterable[Optional[str]]) -> Optional[str]:
+    best: Optional[Tuple[_dt.datetime, str]] = None
+    for v in values:
+        if not v:
+            continue
+        try:
+            t = _dt.datetime.fromisoformat(v.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=_dt.timezone.utc)
+        if best is None or t < best[0]:
+            best = (t, v)
+    return best[1] if best else None
+def history_days(path: str) -> Optional[Dict[str, Any]]:
+    try:
+        if os.path.getsize(path) > CC_HISTORY_MAX_BYTES:
+            return None
+        fh = open(path, "rb")
+    except OSError:
+        return None
+    days: Dict[str, int] = {}
+    hours: Dict[str, Dict[str, int]] = {}
+    first = last = None
+    lines = 0
+    with fh:
+        for raw in fh:
+            if not raw.strip():
+                continue
+            lines += 1
+            try:
+                rec = json.loads(raw.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            ts = rec.get("timestamp")
+            if isinstance(ts, bool) or not isinstance(ts, (int, float)) or ts <= 0:
+                continue
+            sec = ts / 1000.0 if ts > 1e11 else float(ts)
+            first = sec if first is None else min(first, sec)
+            last = sec if last is None else max(last, sec)
+            text = rec.get("display") if isinstance(rec.get("display"), str) else ""
+            if not text.strip() or text.lstrip().startswith(("/", "!")):
+                continue
+            pasted = rec.get("pastedContents")
+            pieces = [text] + ([v["content"] for v in pasted.values() if isinstance(v, dict)
+                                and isinstance(v.get("content"), str)] if isinstance(pasted, dict) else [])
+            if _health.health_text("\n".join(pieces)):
+                continue
+            t = to_pt(sec)
+            d, hr = t.date().isoformat(), str(t.hour)
+            days[d] = days.get(d, 0) + 1
+            hd = hours.setdefault(d, {})
+            hd[hr] = hd.get(hr, 0) + 1
+    if not lines:
+        return None
+    if len(days) > CC_HISTORY_MAX_DAYS:
+        days = dict(sorted(days.items())[-CC_HISTORY_MAX_DAYS:])
+    hours = {d: dict(sorted(hours[d].items(), key=lambda kv: int(kv[0]))) for d in sorted(days)}
+    def iso(t: Optional[float]) -> Optional[str]:
+        return (_dt.datetime.fromtimestamp(t, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+                if t is not None else None)
+    return {"days": dict(sorted(days.items())), "hours": hours, "first_at": iso(first), "last_at": iso(last),
+            "lines": lines}
+def cc_history_inputs() -> List[str]:
+    return _claude_json_paths() + _cowork_json_paths() + [history_path()] + _desktop_index_paths()
+def _inputs_sig(paths: List[str]) -> str:
+    h = hashlib.sha256()
+    for p in paths:
+        st = _stat(p)
+        h.update(("%s|%s\n" % (p, "%d:%d" % (st.st_size, st.st_mtime_ns) if st else "-")).encode("utf-8", "replace"))
+    return h.hexdigest()
+def cc_history_summary() -> Dict[str, Any]:
+    firsts, startups = [], None
+    for p in _claude_json_paths():
+        fs, ns = _two_fields(p)
+        firsts.append(fs)
+        if ns is not None:
+            startups = (startups or 0) + ns
+    cowork = _earliest(_two_fields(p)[0] for p in _cowork_json_paths())
+    return {"v": 1, "first_start": _earliest(firsts), "num_startups": startups, "cowork_first_start": cowork,
+            "history": history_days(history_path()), "desktop": desktop_days()}
+def send_cc_history(ddir: str, server: "Server", now: Optional[float] = None) -> str:
+    now = time.time() if now is None else now
+    path = os.path.join(ddir, CC_HISTORY_SENT)
+    try:
+        try:
+            with open(path, "r") as fh:
+                prev = json.load(fh)
+            prev = prev if isinstance(prev, dict) else {}
+        except (OSError, ValueError):
+            prev = {}
+        sig = _inputs_sig(cc_history_inputs())
+        if prev.get("inputs") == sig and now - float(prev.get("at") or 0) < CC_HISTORY_RESEND:
+            return "same"
+        summary = cc_history_summary()
+        if all(summary[k] is None for k in ("first_start", "history", "cowork_first_start", "desktop")):
+            return "nothing"
+        server.cc_history(summary)
+        write_atomic(path, _json_body({"inputs": sig, "at": now}))
+        return "sent"
+    except Exception as e:
+        log.info("history summary not sent: %s", type(e).__name__)
+        return "failed"
 def mark_revoked(ddir: str) -> None:
     dev = load_device(ddir)
     if dev and not dev.get("revoked_at"):
@@ -1608,7 +1808,10 @@ def full_work_waiting(ddir: str, server: Server, cands: Dict[str, Candidate], st
                 return True
         except OSError:
             pass
-        return bool(full_candidates(cands, state, ddir, idle, _full_state_load(ddir), time.time()))
+        fstate = _full_state_load(ddir)
+        now = time.time()
+        return bool(full_candidates(cands, state, ddir, idle, fstate, now)) or bool(
+            full_history_pending(fstate, now, idle))
     except Exception:
         log_exc("full capture check")
         return False
@@ -1644,22 +1847,54 @@ def full_candidates(cands: Dict[str, Candidate], state: State, ddir: str, idle_h
         out.append((c, prev[1]))
     out.sort(key=lambda t: (t[0].birth, t[0].key))
     return out
+def _full_collector() -> Dict[str, Any]:
+    return {"name": "hours-plugin", "version": plugin_version(), "vendor_hash": vendor_info()["vendor_hash"]}
+def _full_queue(key: str, session_id: str, revision: int, source: str, built: Any, fdir: str) -> str:
+    from hours.fullcapture import record as rec
+    codec, data = rec.compress(built.jsonl)
+    parts = max(1, -(-len(data) // rec.PART_BYTES))
+    base = "%s.r%d.%s" % (_full_safe(key), revision, built.sha256[:8])
+    meta = {"key": key, "session_id": session_id, "revision": revision, "source": source, "sha256": built.sha256,
+            "raw_bytes": len(built.jsonl), "codec": codec, "parts": parts, "part_bytes": rec.PART_BYTES,
+            "bytes": len(data)}
+    os.makedirs(fdir, mode=0o700, exist_ok=True)
+    write_atomic(os.path.join(fdir, base + ".bin"), data)
+    write_atomic(os.path.join(fdir, base + ".meta"), _json_body(meta))
+    _full_drop_key(fdir, key, base)
+    return base
 def _full_build(c: Candidate, revision: int, fdir: str) -> Optional[str]:
     from hours.fullcapture import record as rec
-    collector = {"name": "hours-plugin", "version": plugin_version(), "vendor_hash": vendor_info()["vendor_hash"]}
+    collector = _full_collector()
     if c.tool == "claude_code":
         built = rec.build_claude_code(c.path, session_id=c.session_id, revision=revision, collector=collector)
     else:
         built = rec.build_codex(c.path, session_id=c.session_id, revision=revision, collector=collector)
-    codec, data = rec.compress(built.jsonl)
-    parts = max(1, -(-len(data) // rec.PART_BYTES))
-    base = "%s.r%d.%s" % (_full_safe(c.key), revision, built.sha256[:8])
-    meta = {"key": c.key, "session_id": c.session_id, "revision": revision, "source": c.tool, "sha256": built.sha256, "raw_bytes": len(built.jsonl), "codec": codec,
-            "parts": parts, "part_bytes": rec.PART_BYTES, "bytes": len(data)}
-    os.makedirs(fdir, mode=0o700, exist_ok=True)
-    write_atomic(os.path.join(fdir, base + ".bin"), data)
-    write_atomic(os.path.join(fdir, base + ".meta"), _json_body(meta))
-    _full_drop_key(fdir, c.key, base)
+    return _full_queue(c.key, c.session_id, revision, c.tool, built, fdir)
+FULL_HISTORY_KEY = "cc_history"
+def full_history_pending(fstate: Dict[str, Any], now: float, idle_hours: float) -> Optional[Tuple[str, str]]:
+    if RUNNING_TOOL[0] != "claude_code":
+        return None
+    p = history_path()
+    st = _stat(p)
+    if st is None or st.st_size == 0 or st.st_size > CC_HISTORY_MAX_BYTES:
+        return None
+    if now - st.st_mtime < idle_hours * 3600:
+        return None
+    sig = "%d:%d" % (st.st_size, int(st.st_mtime))
+    h = fstate.get("history") if isinstance(fstate.get("history"), dict) else {}
+    if h.get("sig") == sig and h.get("id"):
+        sk = fstate["skip"].get(_full_ref(FULL_HISTORY_KEY, int(h.get("rev") or 0)))
+        if not (sk and sk.get("why") in ("not_eligible", "full") and now - float(sk.get("at") or 0) >= FULL_RETRY_AFTER):
+            return None
+    return p, sig
+def _full_build_history(path: str, sig: str, fdir: str, fstate: Dict[str, Any]) -> str:
+    from hours.fullcapture import record as rec
+    h = fstate.get("history") if isinstance(fstate.get("history"), dict) else {}
+    hid = str(h.get("id") or uuid.uuid4())
+    rev = int(h.get("rev") or 0) + 1
+    built = rec.build_history(path, session_id=hid, revision=rev, collector=_full_collector())
+    base = _full_queue(FULL_HISTORY_KEY, hid, rev, rec.HISTORY_SOURCE, built, fdir)
+    fstate["history"] = {"id": hid, "rev": rev, "sig": sig}
     return base
 def _full_upload(server: Server, ddir: str, fdir: str, base: str, fstate: Dict[str, Any], now: float,
                  gate: Optional[Any] = None, bucket: Optional["TokenBucket"] = None) -> str:
@@ -1797,6 +2032,20 @@ def full_capture_pass(ddir: str, server: Server, cands: Dict[str, Candidate], st
                 out = _full_upload(server, ddir, fdir, base, fstate, now, gate, bucket)
                 res[out] = res.get(out, 0) + 1
                 _full_state_save(ddir, fstate)
+            hp = full_history_pending(fstate, now, idle)
+            if hp is not None and _full_outbox_bytes(fdir) <= FULL_OUTBOX_MAX_BYTES:
+                gate()
+                try:
+                    base = _full_build_history(hp[0], hp[1], fdir, fstate)
+                except Exception:
+                    log_exc("full build history")
+                    base = None
+                if base:
+                    _full_state_save(ddir, fstate)
+                    out = _full_upload(server, ddir, fdir, base, fstate, now, gate, bucket)
+                    res[out] = res.get(out, 0) + 1
+                    res["history"] = out
+                    _full_state_save(ddir, fstate)
         except FullStop as e:
             res["stopped"] = str(e)
             log.info("full capture stopped: %s", e)
@@ -2188,6 +2437,8 @@ def run_once(ddir: str, args: argparse.Namespace, trigger: str, server: Optional
         timing["upload_after_clean"] = round(time.time() - t0, 3)
         if server is not None and summary.get("stopped") not in SECURITY_STOPS + ("cancelled", "token_refused"):
             spawn_full = full_work_waiting(ddir, server, cands, state)
+            if RUNNING_TOOL[0] == "claude_code":
+                summary["cc_history"] = send_cc_history(ddir, server)
         prune_cache(ddir)
     except Cancelled:
         summary["stopped"] = "cancelled"

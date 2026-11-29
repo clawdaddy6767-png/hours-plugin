@@ -68,9 +68,19 @@ def chat_prose(msg: Dict[str, Any]) -> str:
             if isinstance(p, str):
                 parts.append(p)
     return "\n".join(parts)
+def history_is_prompt(rec: Dict[str, Any]) -> bool:
+    return True
+def history_prose(rec: Dict[str, Any]) -> str:
+    parts: List[str] = [rec["display"]] if isinstance(rec.get("display"), str) else []
+    pasted = rec.get("pastedContents")
+    if isinstance(pasted, dict):
+        for v in pasted.values():
+            if isinstance(v, dict) and isinstance(v.get("content"), str):
+                parts.append(v["content"])
+    return "\n".join(parts)
 ADAPTERS: Dict[str, Tuple[Callable[[Dict[str, Any]], bool], Callable[[Dict[str, Any]], str]]] = {
     "claude_code": (cc_is_prompt, cc_prose), "codex": (codex_is_prompt, codex_prose),
-    "chat": (chat_is_prompt, chat_prose)}
+    "chat": (chat_is_prompt, chat_prose), "history": (history_is_prompt, history_prose)}
 def _has_restricted(o: Any) -> bool:
     if isinstance(o, str):
         return "<RESTRICTED_" in o and bool(RESTRICTED_PH.search(o))
