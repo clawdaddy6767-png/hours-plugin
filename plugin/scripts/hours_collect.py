@@ -1644,6 +1644,10 @@ FULL_OUTBOX_MAX_BYTES = 1 << 30
 FULL_DEFAULT_IDLE_HOURS = 6.0
 FULL_RETRY_AFTER = 24 * 3600
 FULL_TOOLS = ("claude_code", "codex")
+FULL_REV_BASE = 100000
+LOCAL_MAX_FILES = 20000
+LOCAL_MAX_BYTES = 512 << 20
+LOCAL_REV_EPOCH = 1767225600
 class FullStop(Exception):
     pass
 def _full_state_load(ddir: str) -> Dict[str, Any]:
@@ -1810,8 +1814,8 @@ def full_work_waiting(ddir: str, server: Server, cands: Dict[str, Candidate], st
             pass
         fstate = _full_state_load(ddir)
         now = time.time()
-        return bool(full_candidates(cands, state, ddir, idle, fstate, now)) or bool(
-            full_history_pending(fstate, now, idle))
+        return bool(full_candidates(cands, state, ddir, idle, fstate, now)) or any(
+            local_pending(cat, fstate, now, idle) for cat in local_categories())
     except Exception:
         log_exc("full capture check")
         return False
@@ -1835,7 +1839,8 @@ def full_candidates(cands: Dict[str, Candidate], state: State, ddir: str, idle_h
             continue
         if now - c.newest_mtime < idle_hours * 3600:
             continue
-        ref = _full_ref(k, prev[1])
+        rev = FULL_REV_BASE + prev[1]
+        ref = _full_ref(k, rev)
         if ref in fstate["done"]:
             continue
         sk = fstate["skip"].get(ref)
@@ -1844,7 +1849,7 @@ def full_candidates(cands: Dict[str, Candidate], state: State, ddir: str, idle_h
                 pass
             else:
                 continue
-        out.append((c, prev[1]))
+        out.append((c, rev))
     out.sort(key=lambda t: (t[0].birth, t[0].key))
     return out
 def _full_collector() -> Dict[str, Any]:
@@ -1862,39 +1867,178 @@ def _full_queue(key: str, session_id: str, revision: int, source: str, built: An
     write_atomic(os.path.join(fdir, base + ".meta"), _json_body(meta))
     _full_drop_key(fdir, key, base)
     return base
+def _walk_files(d: str, prefix: str, role: str, keep: Any = None, cap: int = LOCAL_MAX_FILES) -> List[Tuple[str, str, str]]:
+    out: List[Tuple[str, str, str]] = []
+    if not os.path.isdir(d) or os.path.islink(d):
+        return out
+    for dp, dn, fn in os.walk(d):
+        dn[:] = sorted(x for x in dn if not x.startswith(".") and not os.path.islink(os.path.join(dp, x)))
+        for f in sorted(fn):
+            full = os.path.join(dp, f)
+            if f == ".DS_Store" or os.path.islink(full) or not os.path.isfile(full):
+                continue
+            if keep is not None and not keep(f):
+                continue
+            out.append((prefix + os.path.relpath(full, d).replace(os.sep, "/"), role, full))
+            if len(out) >= cap:
+                return out
+    return out
+def session_extras(c: Candidate) -> List[Tuple[str, str, str]]:
+    if c.tool != "claude_code":
+        return []
+    cfg = os.path.dirname(os.path.dirname(os.path.dirname(c.path)))
+    out: List[Tuple[str, str, str]] = []
+    for sub, role in (("file-history", "file_history"), ("image-cache", "image")):
+        out += _walk_files(os.path.join(cfg, sub, c.session_id), sub + "/", role)
+    if c.origin == "cowork_local":
+        local = os.path.dirname(cfg)
+        if os.path.basename(local).startswith("local_"):
+            for sub, role in (("uploads", "upload"), ("outputs", "output")):
+                out += _walk_files(os.path.join(local, sub), "cowork/%s/" % sub, role)
+    return out
 def _full_build(c: Candidate, revision: int, fdir: str) -> Optional[str]:
     from hours.fullcapture import record as rec
     collector = _full_collector()
     if c.tool == "claude_code":
-        built = rec.build_claude_code(c.path, session_id=c.session_id, revision=revision, collector=collector)
+        built = rec.build_claude_code(c.path, session_id=c.session_id, revision=revision, collector=collector,
+                                      extra_files=session_extras(c))
     else:
         built = rec.build_codex(c.path, session_id=c.session_id, revision=revision, collector=collector)
     return _full_queue(c.key, c.session_id, revision, c.tool, built, fdir)
-FULL_HISTORY_KEY = "cc_history"
-def full_history_pending(fstate: Dict[str, Any], now: float, idle_hours: float) -> Optional[Tuple[str, str]]:
-    if RUNNING_TOOL[0] != "claude_code":
+LOCAL_CATEGORIES = ("claude_code_history", "claude_code_local", "claude_desktop", "codex_local")
+def _machine_key() -> str:
+    return hashlib.sha256(("%s\n%s" % (os.path.expanduser("~"), socket.gethostname())).encode("utf-8", "replace")
+                          ).hexdigest()
+def local_record_id(category: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "hours-local/%s/%s" % (category, _machine_key())))
+def _desktop_bases() -> List[str]:
+    bases = [os.path.expanduser("~/Library/Application Support/Claude")]
+    if os.environ.get("APPDATA"):
+        bases.append(os.path.join(os.environ["APPDATA"], "Claude"))
+    return [b for b in bases if os.path.isdir(b)]
+class SqliteTable:
+    def __init__(self, path: str, table: str, limit: int = 200000) -> None:
+        self.path, self.table, self.limit = path, table, limit
+    def _conn(self):
+        return sqlite3.connect("file:%s?mode=ro&immutable=1" % urllib.parse.quote(self.path), uri=True)
+    def count(self) -> int:
+        try:
+            c = self._conn()
+            try:
+                return int(c.execute('select count(*) from "%s"' % self.table.replace('"', "")).fetchone()[0])
+            finally:
+                c.close()
+        except sqlite3.Error:
+            return 0
+    def __iter__(self):
+        import base64
+        try:
+            c = self._conn()
+        except sqlite3.Error:
+            return
+        try:
+            cur = c.execute('select * from "%s" limit %d' % (self.table.replace('"', ""), self.limit))
+            cols = [d[0] for d in cur.description]
+            for row in cur:
+                yield {"hours_table": self.table, "row": {k: ({"hours_bytes": base64.b64encode(v).decode("ascii")}
+                                                              if isinstance(v, bytes) else v)
+                                                          for k, v in zip(cols, row)}}
+        except sqlite3.Error:
+            return
+        finally:
+            c.close()
+def local_entries(category: str) -> List[Tuple[str, str, Any]]:
+    import glob
+    out: List[Tuple[str, str, Any]] = []
+    if category == "claude_code_history":
+        p = history_path()
+        return [("history.jsonl", "history", p)] if os.path.isfile(p) else []
+    if category == "claude_code_local":
+        base = claude_config_dir()
+        for f in ("CLAUDE.md", "settings.json", "stats-cache.json"):
+            if os.path.isfile(os.path.join(base, f)):
+                out.append((f, "config", os.path.join(base, f)))
+        for sub, role in (("skills", "config"), ("commands", "config"), ("agents", "config"),
+                          ("output-styles", "config"), ("scheduled-tasks", "config"), ("plans", "file"),
+                          ("todos", "file"), ("tasks", "file"), ("paste-cache", "file")):
+            out += _walk_files(os.path.join(base, sub), sub + "/", role)
+        for proj in _listdir(os.path.join(base, "projects")):
+            key = hashlib.sha256(proj.encode("utf-8", "replace")).hexdigest()[:16]
+            out += _walk_files(os.path.join(base, "projects", proj, "memory"), "projects/%s/memory/" % key, "memory")
+        return out
+    if category == "claude_desktop":
+        for b in _desktop_bases():
+            out += _walk_files(os.path.join(b, "claude-code-sessions"), "claude-code-sessions/", "desktop_session",
+                               keep=lambda f: f.startswith("local_") and f.endswith(".json"))
+            for p in sorted(glob.glob(os.path.join(glob.escape(b), "local-agent-mode-sessions", "*", "*",
+                                                   "local_*.json"))):
+                out.append(("local-agent-mode-sessions/" + os.path.relpath(p, os.path.join(
+                    b, "local-agent-mode-sessions")).replace(os.sep, "/"), "desktop_session", p))
+            out += _walk_files(os.path.join(b, "side-session-notes"), "side-session-notes/", "note")
+        return out
+    if category == "codex_local":
+        base = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
+        if not os.path.isdir(base):
+            return []
+        for f, role in (("history.jsonl", "prompts"), ("session_index.jsonl", "table"), ("AGENTS.md", "config"),
+                        ("config.toml", "config")):
+            if os.path.isfile(os.path.join(base, f)):
+                out.append((f, role, os.path.join(base, f)))
+        for sub in ("prompts", "skills", "memories"):
+            out += _walk_files(os.path.join(base, sub), sub + "/", "config")
+        for pattern, table in (("state_*.sqlite", "threads"), ("memories_*.sqlite", "stage1_outputs"),
+                               ("goals_*.sqlite", "thread_goals")):
+            for db in sorted(glob.glob(os.path.join(glob.escape(base), pattern))):
+                t = SqliteTable(db, table)
+                if t.count():
+                    out.append(("%s#%s" % (os.path.basename(db), table), "table", t))
+        return out
+    return []
+def local_categories() -> Tuple[str, ...]:
+    if RUNNING_TOOL[0] == "claude_code":
+        return LOCAL_CATEGORIES
+    if RUNNING_TOOL[0] == "codex":
+        return ("codex_local",)
+    return ()
+def _entries_sig(entries: List[Tuple[str, str, Any]]) -> Tuple[str, float, int]:
+    h = hashlib.sha256()
+    newest, total = 0.0, 0
+    for rel, role, src in entries:
+        paths = [src] if isinstance(src, str) else [src.path, src.path + "-wal"]
+        for p in paths:
+            st = _stat(p)
+            if st is None:
+                continue
+            h.update(("%s|%s|%d|%d\n" % (rel, role, st.st_size, st.st_mtime_ns)).encode("utf-8", "replace"))
+            newest = max(newest, st.st_mtime)
+            total += st.st_size
+    return h.hexdigest(), newest, total
+def local_pending(category: str, fstate: Dict[str, Any], now: float, idle_hours: float
+                  ) -> Optional[Tuple[List[Tuple[str, str, Any]], str]]:
+    entries = local_entries(category)
+    if not entries:
         return None
-    p = history_path()
-    st = _stat(p)
-    if st is None or st.st_size == 0 or st.st_size > CC_HISTORY_MAX_BYTES:
+    sig, newest, total = _entries_sig(entries)
+    if total > LOCAL_MAX_BYTES or now - newest < idle_hours * 3600:
         return None
-    if now - st.st_mtime < idle_hours * 3600:
-        return None
-    sig = "%d:%d" % (st.st_size, int(st.st_mtime))
-    h = fstate.get("history") if isinstance(fstate.get("history"), dict) else {}
-    if h.get("sig") == sig and h.get("id"):
-        sk = fstate["skip"].get(_full_ref(FULL_HISTORY_KEY, int(h.get("rev") or 0)))
+    st = (fstate.get("local") or {}).get(category) or {}
+    if st.get("sig") == sig:
+        sk = fstate["skip"].get(_full_ref(category, int(st.get("rev") or 0)))
         if not (sk and sk.get("why") in ("not_eligible", "full") and now - float(sk.get("at") or 0) >= FULL_RETRY_AFTER):
             return None
-    return p, sig
-def _full_build_history(path: str, sig: str, fdir: str, fstate: Dict[str, Any]) -> str:
+    return entries, sig
+def _full_build_local(category: str, entries: List[Tuple[str, str, Any]], sig: str, fdir: str,
+                      fstate: Dict[str, Any], now: float) -> str:
     from hours.fullcapture import record as rec
-    h = fstate.get("history") if isinstance(fstate.get("history"), dict) else {}
-    hid = str(h.get("id") or uuid.uuid4())
-    rev = int(h.get("rev") or 0) + 1
-    built = rec.build_history(path, session_id=hid, revision=rev, collector=_full_collector())
-    base = _full_queue(FULL_HISTORY_KEY, hid, rev, rec.HISTORY_SOURCE, built, fdir)
-    fstate["history"] = {"id": hid, "rev": rev, "sig": sig}
+    st = (fstate.get("local") or {}).get(category) or {}
+    rev = max(int((now - LOCAL_REV_EPOCH) // 3600) + 1, int(st.get("rev") or 0) + 1)
+    rid = local_record_id(category)
+    if category == "claude_code_history":
+        built = rec.build_history(entries[0][2], session_id=rid, revision=rev, collector=_full_collector())
+    else:
+        built = rec.build_local(category, entries, session_id=rid, revision=rev, collector=_full_collector())
+    base = _full_queue(category, rid, rev, category, built, fdir)
+    fstate.setdefault("local", {})[category] = {"rev": rev, "sig": sig}
     return base
 def _full_upload(server: Server, ddir: str, fdir: str, base: str, fstate: Dict[str, Any], now: float,
                  gate: Optional[Any] = None, bucket: Optional["TokenBucket"] = None) -> str:
@@ -2032,20 +2176,23 @@ def full_capture_pass(ddir: str, server: Server, cands: Dict[str, Candidate], st
                 out = _full_upload(server, ddir, fdir, base, fstate, now, gate, bucket)
                 res[out] = res.get(out, 0) + 1
                 _full_state_save(ddir, fstate)
-            hp = full_history_pending(fstate, now, idle)
-            if hp is not None and _full_outbox_bytes(fdir) <= FULL_OUTBOX_MAX_BYTES:
+            for cat in local_categories():
+                if _full_outbox_bytes(fdir) > FULL_OUTBOX_MAX_BYTES:
+                    break
+                lp = local_pending(cat, fstate, now, idle)
+                if lp is None:
+                    continue
                 gate()
                 try:
-                    base = _full_build_history(hp[0], hp[1], fdir, fstate)
+                    base = _full_build_local(cat, lp[0], lp[1], fdir, fstate, now)
                 except Exception:
-                    log_exc("full build history")
-                    base = None
-                if base:
-                    _full_state_save(ddir, fstate)
-                    out = _full_upload(server, ddir, fdir, base, fstate, now, gate, bucket)
-                    res[out] = res.get(out, 0) + 1
-                    res["history"] = out
-                    _full_state_save(ddir, fstate)
+                    log_exc("full build " + cat)
+                    continue
+                _full_state_save(ddir, fstate)
+                out = _full_upload(server, ddir, fdir, base, fstate, now, gate, bucket)
+                res[out] = res.get(out, 0) + 1
+                res[cat] = out
+                _full_state_save(ddir, fstate)
         except FullStop as e:
             res["stopped"] = str(e)
             log.info("full capture stopped: %s", e)

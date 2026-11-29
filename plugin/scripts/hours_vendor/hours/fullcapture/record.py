@@ -1,5 +1,7 @@
 from __future__ import annotations
+import base64
 import gzip
+import re
 import hashlib
 import io
 import json
@@ -12,6 +14,24 @@ from .outcome import Outcome
 from .scrub import PROFILE as SCRUB_PROFILE, FullScrubber
 FORMAT = 1
 PART_BYTES = 4 * 1024 * 1024
+FILE_MAX_BYTES = 64 * 1024 * 1024
+ROLE_KIND = {"history": "history", "file": "line", "file_history": "line", "upload": "line", "output": "line",
+             "image": "line", "config": "line", "memory": "line", "note": "line",
+             "desktop_session": "desktop_session", "table": "line", "prompts": "line"}
+TEXT_CHUNK = 64 * 1024
+DESKTOP_DROP = frozenset({"promptAppendSnapshot", "pendingSystemReminder"})
+_PARA = re.compile(r"(?<=\n\n)")
+def text_chunks(text: str) -> List[str]:
+    out: List[str] = []
+    for part in _PARA.split(text):
+        while len(part) > TEXT_CHUNK:
+            cut = part.rfind("\n", 0, TEXT_CHUNK)
+            cut = cut + 1 if cut > 0 else TEXT_CHUNK
+            out.append(part[:cut])
+            part = part[cut:]
+        if part:
+            out.append(part)
+    return out or [""]
 ZSTD_LEVEL = 9
 GZIP_LEVEL = 6
 def dumps(obj: Any) -> str:
@@ -34,14 +54,49 @@ def claude_code_files(main_path: str) -> List[Tuple[str, str, str]]:
         for dp, dn, fn in os.walk(side):
             dn.sort()
             for f in sorted(fn):
-                if not (f.endswith(".jsonl") or f.endswith(".json")):
+                if f == ".DS_Store":
                     continue
                 p = os.path.join(dp, f)
+                if not os.path.isfile(p):
+                    continue
                 rel = os.path.relpath(p, side).replace(os.sep, "/")
-                role = "meta" if f.endswith(".json") else ("workflow" if "/workflows/" in "/" + rel else "subagent")
+                if f.endswith(".json"):
+                    role = "meta"
+                elif f.endswith(".jsonl"):
+                    role = "workflow" if "/workflows/" in "/" + rel else "subagent"
+                else:
+                    role = "file"
                 found.append((rel, role, p))
         out += found
     return out
+def file_records(path: str, max_bytes: int = FILE_MAX_BYTES) -> Iterator[Tuple[Any, int]]:
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return
+    if size > max_bytes:
+        yield {"hours_skipped": "too_big", "bytes": size}, 0
+        return
+    if path.endswith(".jsonl") or path.endswith(".jsonl.zst"):
+        yield from _lines(path)
+        return
+    if path.endswith(".json"):
+        obj, n = _whole_json(path)
+        yield obj, n
+        return
+    with open(path, "rb") as fh:
+        data = fh.read()
+    if b"\x00" not in data:
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            text = None
+        if text is not None:
+            chunks = text_chunks(text)
+            for i, chunk in enumerate(chunks):
+                yield {"hours_text": chunk}, (len(data) if i == 0 else 0)
+            return
+    yield {"hours_bytes": base64.b64encode(data).decode("ascii"), "bytes": len(data)}, len(data)
 def _lines(path: str) -> Iterator[Tuple[Any, int]]:
     if path.endswith(".zst"):
         data = decompress("zstd", open(path, "rb").read())
@@ -81,15 +136,38 @@ def _finish(header: Dict[str, Any], body: List[str], source_bytes: int, removed:
     return Built(jsonl=data, sha256=hashlib.sha256(data).hexdigest(), source_bytes=source_bytes,
                  lines=1 + len(body), removed_segments=removed, scrub=sc.snapshot(), files=header["files"],
                  outcome=header.get("outcome") or {})
+def _file_section(rel: str, role: str, records: Iterable[Tuple[Any, int]], sc: FullScrubber,
+                  body: List[str]) -> Tuple[int, int, int]:
+    body.append(dumps({"hours_file": rel, "role": role}))
+    seg = health_raw.Segmenter(ROLE_KIND.get(role, "file"))
+    n = total = 0
+    for rec, size in records:
+        total += size
+        if role == "desktop_session" and isinstance(rec, dict):
+            rec = {k: v for k, v in rec.items() if k not in DESKTOP_DROP}
+        for keep in seg.feed(sc.scrub_tree(rec)):
+            body.append(dumps(keep))
+            n += 1
+    for keep in seg.close():
+        body.append(dumps(keep))
+        n += 1
+    return n, total, seg.removed
 def build_claude_code(main_path: str, *, session_id: str, revision: int, collector: Dict[str, Any],
                       captured_at: Optional[str] = None, source: str = "claude_code",
-                      scrubber: Optional[FullScrubber] = None) -> Built:
+                      scrubber: Optional[FullScrubber] = None,
+                      extra_files: Optional[List[Tuple[str, str, str]]] = None) -> Built:
     sc = scrubber or FullScrubber()
     oc = Outcome("claude_code")
     files: List[Dict[str, Any]] = []
     body: List[str] = []
     total = removed = 0
-    for rel, role, path in claude_code_files(main_path):
+    for rel, role, path in claude_code_files(main_path) + list(extra_files or []):
+        if role in ROLE_KIND:
+            n, size, rm = _file_section(rel, role, file_records(path), sc, body)
+            total += size
+            removed += rm
+            files.append({"path": rel, "role": role, "lines": n})
+            continue
         body.append(dumps({"hours_file": rel, "role": role}))
         n = 0
         if role == "meta":
@@ -135,6 +213,21 @@ def build_codex(path: str, *, session_id: str, revision: int, collector: Dict[st
     return _finish(_header("codex", session_id, revision, collector, captured_at, files, oc.result()), body, total,
                    seg.removed, sc)
 HISTORY_SOURCE = "claude_code_history"
+LOCAL_SOURCES = ("claude_code_local", "claude_desktop", "codex_local")
+def build_local(source: str, entries: List[Tuple[str, str, Any]], *, session_id: str, revision: int,
+                collector: Dict[str, Any], captured_at: Optional[str] = None,
+                scrubber: Optional[FullScrubber] = None) -> Built:
+    sc = scrubber or FullScrubber()
+    files: List[Dict[str, Any]] = []
+    body: List[str] = []
+    total = removed = 0
+    for rel, role, src in entries:
+        records = file_records(src) if isinstance(src, str) else ((r, 0) for r in src)
+        n, size, rm = _file_section(rel, role, records, sc, body)
+        total += size
+        removed += rm
+        files.append({"path": rel, "role": role, "lines": n})
+    return _finish(_header(source, session_id, revision, collector, captured_at, files), body, total, removed, sc)
 def build_history(path: str, *, session_id: str, revision: int, collector: Dict[str, Any],
                   captured_at: Optional[str] = None, scrubber: Optional[FullScrubber] = None) -> Built:
     sc = scrubber or FullScrubber()

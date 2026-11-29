@@ -9,6 +9,7 @@ NO_SCRUB_KEYS = frozenset({
     "stop_sequence", "version", "gitBranch", "cwd", "userType", "isSidechain", "isMeta", "agentId", "slug",
     "parent_tool_use_id", "promptId", "sourceToolAssistantUUID", "logicalParentUuid", "entrypoint", "subtype",
     "level", "name", "signature", "media_type", "encoding",
+    "hours_bytes",
 })
 _PROVIDER = [(k, pat) for k, pat in _p.SECRET_PATTERNS if k in _p.PROVIDER_KINDS or k in ("JWT", "CONN_STRING")]
 _URL_CRED = dict(_p.SECRET_PATTERNS)["URL_CREDENTIALS"]

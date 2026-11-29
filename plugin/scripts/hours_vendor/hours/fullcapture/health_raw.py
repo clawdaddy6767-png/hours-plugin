@@ -78,7 +78,34 @@ def history_prose(rec: Dict[str, Any]) -> str:
             if isinstance(v, dict) and isinstance(v.get("content"), str):
                 parts.append(v["content"])
     return "\n".join(parts)
+PROSE_CAP = 1 << 20
+DESKTOP_CONFIG_KEYS = frozenset({"remoteMcpServersConfig", "enabledMcpTools", "toolSurfaceSnapshot",
+                                 "promptAppendSnapshot", "pendingSystemReminder", "sessionPermissionUpdates",
+                                 "alwaysAllowedReasons"})
+def all_strings(rec: Any, skip: frozenset = frozenset()) -> str:
+    out: List[str] = []
+    n = 0
+    stack = [rec]
+    while stack and n < PROSE_CAP:
+        o = stack.pop()
+        if isinstance(o, str):
+            out.append(o)
+            n += len(o)
+        elif isinstance(o, dict):
+            stack.extend(v for k, v in o.items() if k != "hours_bytes" and k not in skip)
+        elif isinstance(o, list):
+            stack.extend(o)
+    return "\n".join(out)[:PROSE_CAP]
+def desktop_prose(rec: Any) -> str:
+    return all_strings(rec, DESKTOP_CONFIG_KEYS)
+def _never(rec: Dict[str, Any]) -> bool:
+    return False
+def _always(rec: Dict[str, Any]) -> bool:
+    return True
 ADAPTERS: Dict[str, Tuple[Callable[[Dict[str, Any]], bool], Callable[[Dict[str, Any]], str]]] = {
+    "file": (_never, all_strings),
+    "line": (_always, all_strings),
+    "desktop_session": (_always, desktop_prose),
     "claude_code": (cc_is_prompt, cc_prose), "codex": (codex_is_prompt, codex_prose),
     "chat": (chat_is_prompt, chat_prose), "history": (history_is_prompt, history_prose)}
 def _has_restricted(o: Any) -> bool:
