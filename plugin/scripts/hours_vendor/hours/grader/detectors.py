@@ -76,6 +76,12 @@ AUTONOMY_STRETCH = 8
 STREAK_MIN = 3
 OD6_MIN = 15
 FAST_UNATTENDED_S = 600
+def _ratio_at_least(a: str, b: str, floor: float) -> Optional[float]:
+    sm = difflib.SequenceMatcher(None, a, b)
+    if sm.real_quick_ratio() < floor or sm.quick_ratio() < floor:
+        return None
+    r = sm.ratio()
+    return r if r >= floor else None
 def _norm_ws(s: str) -> str:
     return re.sub(r"\s+", " ", (s or "").strip().lower())
 def _sig(name: str, arg: str) -> str:
@@ -453,8 +459,8 @@ def compute(turns: List[Turn], id_of: Dict[str, str], session: Session,
         if prev_prompt is not None and not state_changed:
             a, b = _norm_ws(prev_prompt.text or ""), _norm_ws(text)
             if len(a.split()) >= 6 and len(b.split()) >= 6 and not _is_approval(a) and not _is_approval(b):
-                r = difflib.SequenceMatcher(None, a, b).ratio()
-                if r >= 0.85:
+                r = _ratio_at_least(a, b, 0.85)
+                if r is not None:
                     reps.append({"turns": [ctx.rid(prev_prompt), ctx.rid(t)], "ratio": round(r, 2)})
         prev_prompt = t
         state_changed = False
@@ -710,7 +716,7 @@ def activity_metrics(turns: List[Turn], ctx: "_Ctx", calls: List[Turn], humans: 
             stop = order[nxt[0].id] if nxt else len(turns)
             interrupted = any(t.kind == "interrupt" for t in turns[order[h.id] + 1:stop])
             a, b = _norm_ws(prev_text or ""), _norm_ws(h.text or "")
-            repeat = bool(a and b and len(b.split()) >= 4 and difflib.SequenceMatcher(None, a, b).ratio() >= 0.85)
+            repeat = bool(a and b and len(b.split()) >= 4 and _ratio_at_least(a, b, 0.85) is not None)
             queued.append({"turn": ctx.rid(h), "interrupted_after": interrupted, "repeat": repeat})
         prev_text = h.text
     out["M33_queue"] = queued
@@ -766,7 +772,7 @@ def agent_launches(turns: List[Turn], ctx: "_Ctx", calls: List[Turn], humans: Li
             init = "user_requested"
         brief = _norm_ws(c.text or c.tool.input_summary or "")
         dup = bool(brief) and len(brief.split()) >= 4 and any(
-            difflib.SequenceMatcher(None, brief, b).ratio() >= NEAR_DUPLICATE_BRIEF for b in briefs)
+            _ratio_at_least(brief, b, NEAR_DUPLICATE_BRIEF) is not None for b in briefs)
         briefs.append(brief)
         info = _child_info(session, c.tool.spawned_agent_id)
         out.append({"turn": ctx.rid(c), "tool": n, "agent_type": _tool_name(atype) if atype else None,

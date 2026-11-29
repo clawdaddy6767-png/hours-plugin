@@ -647,6 +647,46 @@ def _project_key(c: Candidate, session: Any) -> Optional[str]:
         return hashlib.sha256(os.path.basename(os.path.dirname(c.path)).encode()).hexdigest()[:16]
     enc = (session.metadata or {}).get("encoded_project_dir")
     return hashlib.sha256(str(enc).encode()).hexdigest()[:16] if enc else None
+WORKTREE_MARK = "--claude-worktrees-"
+ROOTS_CAP = 2000
+ROOTS_SENT_FILE = "project_roots.sent"
+def folder_key(name: str) -> str:
+    return hashlib.sha256(name.encode()).hexdigest()[:16]
+def repo_folder(name: str) -> Optional[str]:
+    i = name.find(WORKTREE_MARK)
+    return name[:i] if i > 0 else None
+def project_roots() -> List[List[str]]:
+    pairs: Dict[str, str] = {}
+    for base, _origin in transcript_roots():
+        for name in _listdir(base):
+            root = repo_folder(name)
+            if root and os.path.isdir(os.path.join(base, name)):
+                k, r = folder_key(name), folder_key(root)
+                if k != r:
+                    pairs.setdefault(k, r)
+    return [[k, pairs[k]] for k in sorted(pairs)][:ROOTS_CAP]
+def send_project_roots(ddir: str, server: "Server", batch_id: str) -> Optional[int]:
+    try:
+        pairs = project_roots()
+        if not pairs:
+            return 0
+        digest = hashlib.sha256(json.dumps(pairs, separators=(",", ":")).encode()).hexdigest()
+        path = os.path.join(ddir, ROOTS_SENT_FILE)
+        try:
+            with open(path, "r") as fh:
+                if fh.read().strip() == digest:
+                    return 0
+        except OSError:
+            pass
+        server.project_roots(batch_id, pairs)
+        with open(path, "w") as fh:
+            fh.write(digest)
+        return len(pairs)
+    except Cancelled:
+        raise
+    except Exception as e:
+        log.info("project roots not sent: %s", type(e).__name__)
+        return None
 INSTRUCTION_FILES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md")
 PROJECT_INSTRUCTION_FILES = INSTRUCTION_FILES + (os.path.join(".github", "copilot-instructions.md"),)
 CONFIG_NAME_CAP = 50
@@ -1206,6 +1246,9 @@ class Server:
     def bundle(self, batch_id: str, gz_body: bytes) -> None:
         self._send("POST", self.url("/api/v1/bundles"), gz_body, {"X-Hours-Batch": batch_id}, gz=True, outage=True,
                    timeout=max(BUNDLE_TIMEOUT, FIRST_REQUEST_TIMEOUT))
+    def project_roots(self, batch_id: str, pairs: List[List[str]]) -> None:
+        self._send("POST", self.url("/api/v1/batches/%s/project-roots" % batch_id), _json_body({"pairs": pairs}),
+                   retries=0, timeout=PROGRESS_TIMEOUT)
     def complete(self, batch_id: str) -> None:
         self._send("POST", self.url("/api/v1/batches/%s/complete" % batch_id), _json_body({}), outage=True)
     def witness(self, body: Dict[str, Any]) -> None:
@@ -2618,6 +2661,7 @@ def run_once(ddir: str, args: argparse.Namespace, trigger: str, server: Optional
             try:
                 batch_id = server.create_batch(sessions_total, raw_total)
                 summary["batch_id"] = batch_id
+                summary["project_roots"] = send_project_roots(ddir, server, batch_id)
             except HttpStatus as e:
                 summary["batch_error"] = "http_%d" % e.status
                 if e.status == 401:
