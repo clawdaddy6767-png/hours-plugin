@@ -63,6 +63,7 @@ WITNESS_READ_CAP = 64 << 20
 WITNESS_KEEP = 500
 DEMO_LINE_TYPE = "x-hours-demo"
 WITNESS_TOOLS = ("claude_code", "codex", "gemini_cli", "antigravity", "copilot_cli")
+VIEW_TOOLS = WITNESS_TOOLS + ("claude_cowork",)
 TOOLS = WITNESS_TOOLS + ("cursor", "opencode", "pi", "hermes", "openclaw", "nanoclaw")
 TOOL_LABELS = {"claude_code": "Claude Code", "codex": "Codex", "gemini_cli": "Gemini CLI",
                "antigravity": "Antigravity", "copilot_cli": "Copilot CLI", "cursor": "Cursor", "opencode": "OpenCode",
@@ -341,11 +342,20 @@ class Candidate:
     @property
     def label(self) -> str:
         return self.key[:8] if self.tool == "claude_code" else self.key[:len(self.tool) + 9]
-def _session_dir_stats(session_dir: str) -> Tuple[int, int, float]:
+SF_DATALESS = 0x40000000
+EVICTED: Dict[str, int] = {"sessions": 0, "files": 0}
+def evicted(st_or_path: Any) -> bool:
+    try:
+        st = os.stat(st_or_path) if isinstance(st_or_path, str) else st_or_path
+    except OSError:
+        return False
+    return bool(getattr(st, "st_flags", 0) & SF_DATALESS)
+def _session_dir_stats(session_dir: str) -> Tuple[int, int, float, bool]:
     n = total = 0
     newest = 0.0
+    away = False
     if not os.path.isdir(session_dir):
-        return 0, 0, 0.0
+        return 0, 0, 0.0, False
     for dirpath, _d, files in os.walk(session_dir):
         for f in files:
             if not f.endswith((".jsonl", ".json")):
@@ -357,7 +367,8 @@ def _session_dir_stats(session_dir: str) -> Tuple[int, int, float]:
             n += 1
             total += st.st_size
             newest = max(newest, st.st_mtime)
-    return n, total, newest
+            away = away or evicted(st)
+    return n, total, newest, away
 def discover(since_days: Optional[float] = None) -> Dict[str, Candidate]:
     best: Dict[str, Candidate] = {}
     cutoff = time.time() - since_days * 86400 if since_days else None
@@ -384,7 +395,10 @@ def discover(since_days: Optional[float] = None) -> Dict[str, Candidate]:
                     continue
                 if not os.path.isfile(path) or st.st_size == 0:
                     continue
-                cnt, sub_bytes, sub_newest = _session_dir_stats(path[:-6])
+                cnt, sub_bytes, sub_newest, away = _session_dir_stats(path[:-6])
+                if away or evicted(st):
+                    EVICTED["sessions"] += 1
+                    continue
                 newest = max(st.st_mtime, sub_newest)
                 if cutoff and newest < cutoff:
                     continue
@@ -399,6 +413,9 @@ def _stat(path: str) -> Optional[os.stat_result]:
     try:
         st = os.stat(path)
     except OSError:
+        return None
+    if evicted(st):
+        EVICTED["sessions"] += 1
         return None
     return st if st.st_size > 0 else None
 def _birth(st: os.stat_result) -> float:
@@ -908,7 +925,7 @@ def _agy_transcript(logs: str, used: Optional[str] = None) -> Optional[str]:
             continue
     return None
 def attest_for(c: Candidate, agy_file: Optional[str] = None, tap: Optional[_ViewTap] = None) -> Dict[str, Any]:
-    if c.tool not in WITNESS_TOOLS:
+    if c.tool not in VIEW_TOOLS:
         return {"v": 2, "source": c.tool, "unreadable": True}
     def blob(p: str) -> str:
         got = tap.blob(p) if tap is not None else None
@@ -1264,7 +1281,7 @@ def _claude_json_paths() -> List[str]:
             rp = os.path.realpath(p)
         except OSError:
             continue
-        if rp not in seen and os.path.isfile(p):
+        if rp not in seen and os.path.isfile(p) and not evicted(p):
             seen.add(rp)
             out.append(p)
     return out
@@ -1354,7 +1371,7 @@ def _earliest(values: Iterable[Optional[str]]) -> Optional[str]:
     return best[1] if best else None
 def history_days(path: str) -> Optional[Dict[str, Any]]:
     try:
-        if os.path.getsize(path) > CC_HISTORY_MAX_BYTES:
+        if os.path.getsize(path) > CC_HISTORY_MAX_BYTES or evicted(path):
             return None
         fh = open(path, "rb")
     except OSError:
@@ -1877,6 +1894,9 @@ def _walk_files(d: str, prefix: str, role: str, keep: Any = None, cap: int = LOC
             full = os.path.join(dp, f)
             if f == ".DS_Store" or os.path.islink(full) or not os.path.isfile(full):
                 continue
+            if evicted(full):
+                EVICTED["files"] += 1
+                continue
             if keep is not None and not keep(f):
                 continue
             out.append((prefix + os.path.relpath(full, d).replace(os.sep, "/"), role, full))
@@ -1948,6 +1968,14 @@ class SqliteTable:
         finally:
             c.close()
 def local_entries(category: str) -> List[Tuple[str, str, Any]]:
+    out = []
+    for e in _local_entries(category):
+        if isinstance(e[2], str) and evicted(e[2]):
+            EVICTED["files"] += 1
+            continue
+        out.append(e)
+    return out
+def _local_entries(category: str) -> List[Tuple[str, str, Any]]:
     import glob
     out: List[Tuple[str, str, Any]] = []
     if category == "claude_code_history":
@@ -2469,8 +2497,12 @@ def run_once(ddir: str, args: argparse.Namespace, trigger: str, server: Optional
     try:
         t0 = time.time()
         skipped: Dict[str, int] = {}
+        EVICTED["sessions"] = 0
         cands = discover_all(args.since, skipped)
         summary["skipped_compressed"] = skipped.get("codex_compressed", 0)
+        summary["skipped_icloud"] = EVICTED["sessions"]
+        if EVICTED["sessions"]:
+            log.info("%d session(s) skipped: their files are in iCloud only", EVICTED["sessions"])
         picked = select(cands, state, sessions=args.sessions, hook_event=args.hook,
                         hook_session=args.hook_session, hook_transcript=args.hook_transcript,
                         hook_tool=args.tool)

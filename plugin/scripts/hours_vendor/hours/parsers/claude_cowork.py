@@ -55,6 +55,8 @@ def parse_cowork_session(path: str, *, keep_text: bool = True,
     for rec in claude_code.iter_records(path, fp.session.warnings):
         if "timestamp" not in rec and rec.get("_audit_timestamp"):
             rec["timestamp"] = rec["_audit_timestamp"]
+        if rec.get("isSynthetic"):
+            rec["isMeta"] = True
         try:
             fp._handle(rec)
         except Exception as exc:

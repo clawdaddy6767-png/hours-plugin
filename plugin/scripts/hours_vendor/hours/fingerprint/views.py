@@ -246,8 +246,18 @@ def antigravity_view(rec: Any, full: bool = False) -> Any:
     if isinstance(rec.get("content"), str):
         v["content"] = {"P": text_view(rec["content"])}
     return v
+COWORK_NAMES = (("_audit_timestamp", "timestamp"), ("session_id", "sessionId"), ("claude_code_version", "version"))
+def cowork_view(rec: Any, full: bool = False) -> Any:
+    if isinstance(rec, dict) and rec.get("type") in CC_CONVERSATION:
+        rec = dict(rec)
+        for theirs, ours in COWORK_NAMES:
+            if theirs in rec and (ours not in rec or theirs == "_audit_timestamp"):
+                rec[ours] = rec[theirs]
+        if rec.get("isSynthetic"):
+            rec["isMeta"] = True
+    return cc_view(rec, full)
 VIEW = {"claude_code": cc_view, "codex": codex_view, "gemini_cli": gemini_view, "copilot_cli": copilot_view,
-        "antigravity": antigravity_view}
+        "antigravity": antigravity_view, "claude_cowork": cowork_view}
 def line_views(source: str, lines: Iterable[Any], full: bool = False) -> List[Any]:
     fn = VIEW[source]
     out: List[Any] = []
@@ -291,6 +301,9 @@ def context(source: str, path: str) -> Dict[str, Any]:
         if folder is None and parts[-1].endswith(".jsonl"):
             folder = parts[-1][:-len(".jsonl")]
         return {"folder": folder}
+    if source == "claude_cowork":
+        folder = parts[-2] if len(parts) >= 2 else ""
+        return {"app_session": folder[len("local_"):][:64] if folder.startswith("local_") else None}
     if source == "antigravity":
         i = parts.index("brain") if "brain" in parts else -1
         return {"conversation_id": parts[i + 1] if 0 <= i < len(parts) - 1 else None}
