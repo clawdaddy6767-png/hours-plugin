@@ -1780,7 +1780,8 @@ class Delivery:
 FULL_OUTBOX = "full_outbox"
 FULL_STATE = "full_state.json"
 FULL_OUTBOX_MAX_BYTES = 1 << 30
-FULL_DEFAULT_IDLE_HOURS = 6.0
+FULL_DEFAULT_IDLE_HOURS = 0.0
+FULL_PART_PARALLEL = 4
 FULL_RETRY_AFTER = 24 * 3600
 FULL_RETRY_WHY = ("not_eligible", "full", "too_large")
 FULL_TOOLS = ("claude_code", "codex")
@@ -1834,12 +1835,9 @@ def _full_drop_key(fdir: str, key: str, keep_base: str = "") -> None:
             base = f[:-5]
             if base != keep_base:
                 _full_drop(fdir, base)
-FULL_DEFAULT_KBPS = 2000.0
-FULL_DEFAULT_BUILD_PAUSE = 0.5
+FULL_DEFAULT_KBPS = 0.0
+FULL_DEFAULT_BUILD_PAUSE = 0.0
 FULL_LOCK = "full_capture.lock"
-SCORING_MARKER = "bundle_pass.active"
-SCORING_MARKER_MAX_AGE = 15 * 60
-SCORING_POLL_SECONDS = 5.0
 def _knob(ping: Dict[str, Any], name: str, default: float, lo: float, hi: float) -> float:
     try:
         v = float(ping.get(name, default))
@@ -1852,52 +1850,14 @@ class TokenBucket:
         self.clock = clock or time.monotonic
         self.sleep = sleep or time.sleep
         self.free_at = 0.0
+        self._lock = threading.Lock()
     def take(self, n: int) -> None:
-        now = self.clock()
-        if now < self.free_at:
-            self.sleep(self.free_at - now)
-            now = self.free_at
-        self.free_at = max(now, self.free_at) + n / self.rate
-def scoring_marker_path(ddir: str) -> str:
-    return os.path.join(ddir, SCORING_MARKER)
-def mark_scoring(ddir: str) -> None:
-    try:
-        write_atomic(scoring_marker_path(ddir), _json_body({"pid": os.getpid(), "ts": time.time()}))
-    except OSError:
-        pass
-def unmark_scoring(ddir: str) -> None:
-    try:
-        with open(scoring_marker_path(ddir), "r") as fh:
-            m = json.load(fh)
-        if int(m.get("pid") or 0) != os.getpid():
-            return
-    except Exception:
-        pass
-    _remove_quiet(scoring_marker_path(ddir))
-def scoring_active(ddir: str, now: Optional[float] = None) -> bool:
-    try:
-        with open(scoring_marker_path(ddir), "r") as fh:
-            m = json.load(fh)
-        ts, pid = float(m.get("ts") or 0), int(m.get("pid") or 0)
-    except Exception:
-        return False
-    if (now if now is not None else time.time()) - ts >= SCORING_MARKER_MAX_AGE:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except OSError:
-        pass
-    return True
-def wait_for_scoring(ddir: str, sleep: Any = None) -> None:
-    sleep = sleep or time.sleep
-    while True:
-        if stop_requested():
-            raise Cancelled()
-        if not scoring_active(ddir):
-            return
-        sleep(SCORING_POLL_SECONDS)
+        with self._lock:
+            now = self.clock()
+            wait = max(0.0, self.free_at - now)
+            self.free_at = max(now, self.free_at) + n / self.rate
+        if wait > 0:
+            self.sleep(wait)
 def acquire_full_lock(ddir: str) -> Optional[Any]:
     fh = open(os.path.join(ddir, FULL_LOCK), "a+")
     try:
@@ -1945,7 +1905,7 @@ def full_work_waiting(ddir: str, server: Server, cands: Dict[str, Candidate], st
         ping = server.ping()
         if ping.get("full_capture") is not True:
             return False
-        idle = _knob(ping, "full_capture_idle_hours", FULL_DEFAULT_IDLE_HOURS, 0, 24 * 30)
+        idle = FULL_DEFAULT_IDLE_HOURS
         fdir = os.path.join(ddir, FULL_OUTBOX)
         try:
             if any(f.endswith(".meta") for f in os.listdir(fdir)):
@@ -2191,6 +2151,39 @@ def _full_build_local(category: str, entries: List[Tuple[str, str, Any]], sig: s
     base = _full_queue(category, rid, rev, category, built, fdir)
     fstate.setdefault("local", {})[category] = {"rev": rev, "sig": sig}
     return base
+def _full_send_parts(server: Server, upload_id: str, to_send: List[Tuple[int, bytes]], gate: Optional[Any],
+                     bucket: Optional["TokenBucket"]) -> None:
+    import concurrent.futures as cf
+    failed = threading.Event()
+    def one(item: Tuple[int, bytes]) -> None:
+        n, piece = item
+        if failed.is_set():
+            return
+        if gate is not None:
+            gate()
+        elif stop_requested():
+            raise Cancelled()
+        if bucket is not None:
+            bucket.take(len(piece))
+        if failed.is_set():
+            return
+        server.full_part(upload_id, n, piece, hashlib.sha256(piece).hexdigest())
+    if len(to_send) <= 1:
+        for item in to_send:
+            one(item)
+        return
+    first: List[BaseException] = []
+    with cf.ThreadPoolExecutor(max_workers=FULL_PART_PARALLEL) as pool:
+        futs = [pool.submit(one, item) for item in to_send]
+        for f in cf.as_completed(futs):
+            exc = None if f.cancelled() else f.exception()
+            if exc is not None and not first:
+                first.append(exc)
+                failed.set()
+                for g in futs:
+                    g.cancel()
+    if first:
+        raise first[0]
 def _full_upload(server: Server, ddir: str, fdir: str, base: str, fstate: Dict[str, Any], now: float,
                  gate: Optional[Any] = None, bucket: Optional["TokenBucket"] = None) -> str:
     try:
@@ -2225,16 +2218,8 @@ def _full_upload(server: Server, ddir: str, fdir: str, base: str, fstate: Dict[s
         if not FULL_ID_RE.match(upload_id):
             raise HttpStatus(502)
         have = set(int(i) for i in (reply.get("have") or []) if isinstance(i, int) and not isinstance(i, bool))
-        for n, piece in enumerate(pieces):
-            if n in have:
-                continue
-            if gate is not None:
-                gate()
-            elif stop_requested():
-                raise Cancelled()
-            if bucket is not None:
-                bucket.take(len(piece))
-            server.full_part(upload_id, n, piece, hashlib.sha256(piece).hexdigest())
+        to_send = [(n, piece) for n, piece in enumerate(pieces) if n not in have]
+        _full_send_parts(server, upload_id, to_send, gate, bucket)
         server.full_complete(upload_id)
     except HttpStatus as e:
         if e.status == 401:
@@ -2272,15 +2257,13 @@ def full_capture_pass(ddir: str, server: Server, cands: Dict[str, Candidate], st
         ping = server.ping()
         if ping.get("full_capture") is not True:
             return {}
-        try:
-            idle = float(ping.get("full_capture_idle_hours", FULL_DEFAULT_IDLE_HOURS))
-            idle = idle if 0 <= idle <= 24 * 30 else FULL_DEFAULT_IDLE_HOURS
-        except (TypeError, ValueError):
-            idle = FULL_DEFAULT_IDLE_HOURS
-        bucket = TokenBucket(_knob(ping, "full_capture_kbps", FULL_DEFAULT_KBPS, 1, 1e6) * 1000.0, clock, sleep)
+        idle = FULL_DEFAULT_IDLE_HOURS
+        kbps = _knob(ping, "full_capture_kbps", FULL_DEFAULT_KBPS, 0, 1e6)
+        bucket = TokenBucket(kbps * 1000.0, clock, sleep) if kbps > 0 else None
         build_pause = _knob(ping, "full_capture_build_pause_s", FULL_DEFAULT_BUILD_PAUSE, 0, 600)
         def gate() -> None:
-            wait_for_scoring(ddir, sleep)
+            if stop_requested():
+                raise Cancelled()
         now = time.time()
         fdir = os.path.join(ddir, FULL_OUTBOX)
         fstate = _full_state_load(ddir)
@@ -2608,6 +2591,10 @@ def clean_all(ddir: str, state: State, picked: List[Candidate], trigger: str):
 def _add_times(acc: Dict[str, float], t: Optional[Dict[str, float]]) -> None:
     for k, v in (t or {}).items():
         acc[k] = acc.get(k, 0.0) + float(v)
+def _start_full_if_waiting(ddir: str, server: Server, cands: Dict[str, Candidate], state: State,
+                           args: argparse.Namespace, summary: Dict[str, Any]) -> None:
+    if full_work_waiting(ddir, server, cands, state):
+        summary["full_worker"] = "started" if start_full_worker(ddir, args.tool) else "not_started"
 def run_once(ddir: str, args: argparse.Namespace, trigger: str, server: Optional[Server] = None,
              force_batch: bool = False) -> Dict[str, Any]:
     state = State(os.path.join(ddir, "state.sqlite3"))
@@ -2619,9 +2606,6 @@ def run_once(ddir: str, args: argparse.Namespace, trigger: str, server: Optional
     timing: Dict[str, float] = {}
     stage_cpu: Dict[str, float] = {}
     delivery: Optional[Delivery] = None
-    spawn_full = False
-    if server is not None:
-        mark_scoring(ddir)
     try:
         t0 = time.time()
         skipped: Dict[str, int] = {}
@@ -2657,6 +2641,7 @@ def run_once(ddir: str, args: argparse.Namespace, trigger: str, server: Optional
         if server is not None:
             if not (len(picked) + len(leftovers)) and not force_batch:
                 summary.update({"delivered": 0, "failed": 0})
+                _start_full_if_waiting(ddir, server, cands, state, args, summary)
                 return summary
             try:
                 batch_id = server.create_batch(sessions_total, raw_total)
@@ -2744,7 +2729,7 @@ def run_once(ddir: str, args: argparse.Namespace, trigger: str, server: Optional
             summary.update(res)
         timing["upload_after_clean"] = round(time.time() - t0, 3)
         if server is not None and summary.get("stopped") not in SECURITY_STOPS + ("cancelled", "token_refused"):
-            spawn_full = full_work_waiting(ddir, server, cands, state)
+            _start_full_if_waiting(ddir, server, cands, state, args, summary)
             if RUNNING_TOOL[0] == "claude_code":
                 summary["cc_history"] = send_cc_history(ddir, server)
         if server is not None and RUNNING_TOOL[0] == "claude_code":
@@ -2761,10 +2746,6 @@ def run_once(ddir: str, args: argparse.Namespace, trigger: str, server: Optional
             except Exception:
                 pass
         state.close()
-        if server is not None:
-            unmark_scoring(ddir)
-    if spawn_full:
-        summary["full_worker"] = "started" if start_full_worker(ddir, args.tool) else "not_started"
     summary["timing"] = timing
     summary["stage_cpu"] = {k: round(v, 2) for k, v in stage_cpu.items()}
     return summary
@@ -3149,6 +3130,8 @@ def cmd_line(args: argparse.Namespace) -> int:
         tool_hooks().add_all(HERE)
     except Exception:
         log_exc("tool hooks")
+    print("Your files keep uploading in the background.")
+    print("Connected. Go back to %s to see your score." % (normalize_site(site) or site))
     return 0
 def confirm_device(ddir: str) -> Optional[Dict[str, Any]]:
     dev = load_device(ddir)
