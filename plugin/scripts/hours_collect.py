@@ -16,6 +16,7 @@ import shutil
 import socket
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -1438,6 +1439,84 @@ def cc_history_summary() -> Dict[str, Any]:
     cowork = _earliest(_two_fields(p)[0] for p in _cowork_json_paths())
     return {"v": 1, "first_start": _earliest(firsts), "num_startups": startups, "cowork_first_start": cowork,
             "history": history_days(history_path()), "desktop": desktop_days()}
+MARKETPLACE = "hours"
+UPDATE_NOTICE = "update_notice.json"
+UPDATE_COMMAND = "claude plugin marketplace update hours && claude plugin update hours@hours"
+def version_key(v: Any) -> Tuple[int, ...]:
+    if not isinstance(v, str) or not re.match(r"^[0-9][0-9A-Za-z.+_-]{0,39}$", v):
+        return ()
+    return tuple(int(x) if x.isdigit() else 0 for x in re.split(r"[.+_-]", v))
+def note_update(ddir: str, ping: Dict[str, Any]) -> str:
+    latest = ping.get("plugin_latest") if isinstance(ping, dict) else None
+    path = os.path.join(ddir, UPDATE_NOTICE)
+    try:
+        if not version_key(latest):
+            return "unknown"
+        if version_key(latest) > version_key(plugin_version()):
+            write_atomic(path, (json.dumps({"latest": latest, "have": plugin_version(),
+                                            "command": UPDATE_COMMAND}) + "\n").encode())
+            return "newer"
+        if os.path.exists(path):
+            os.remove(path)
+        return "current"
+    except Exception:
+        log_exc("update notice")
+        return "unknown"
+def _marketplace_source(known_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    try:
+        with open(known_path or os.path.join(claude_config_dir(), "plugins", "known_marketplaces.json"),
+                  encoding="utf-8") as fh:
+            src = (json.load(fh).get(MARKETPLACE) or {}).get("source")
+    except Exception:
+        return None
+    return dict(src) if isinstance(src, dict) and isinstance(src.get("source"), str) else None
+def ensure_auto_update(settings_path: Optional[str] = None, known_path: Optional[str] = None) -> str:
+    p = os.path.realpath(settings_path or os.path.join(claude_config_dir(), "settings.json"))
+    try:
+        d: Any = {}
+        if os.path.exists(p):
+            if evicted(p):
+                return "skipped"
+            with open(p, encoding="utf-8") as fh:
+                raw = fh.read()
+            d = json.loads(raw) if raw.strip() else {}
+        if not isinstance(d, dict):
+            return "skipped"
+        ekm = d.get("extraKnownMarketplaces")
+        if ekm is None:
+            ekm = d["extraKnownMarketplaces"] = {}
+        if not isinstance(ekm, dict):
+            return "skipped"
+        entry = ekm.get(MARKETPLACE)
+        if entry is None:
+            src = _marketplace_source(known_path)
+            if src is None:
+                return "skipped"
+            entry = ekm[MARKETPLACE] = {"source": src}
+        if not isinstance(entry, dict):
+            return "skipped"
+        if entry.get("autoUpdate") is True:
+            return "on"
+        entry["autoUpdate"] = True
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        mode = os.stat(p).st_mode & 0o777 if os.path.exists(p) else 0o600
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p), prefix=".settings.json.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(d, fh, indent=2, ensure_ascii=False)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp, mode)
+            os.replace(tmp, p)
+        except Exception:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+        return "set"
+    except Exception:
+        log_exc("auto update")
+        return "skipped"
 def send_cc_history(ddir: str, server: "Server", now: Optional[float] = None) -> str:
     now = time.time() if now is None else now
     path = os.path.join(ddir, CC_HISTORY_SENT)
@@ -2618,6 +2697,9 @@ def run_once(ddir: str, args: argparse.Namespace, trigger: str, server: Optional
             spawn_full = full_work_waiting(ddir, server, cands, state)
             if RUNNING_TOOL[0] == "claude_code":
                 summary["cc_history"] = send_cc_history(ddir, server)
+        if server is not None and RUNNING_TOOL[0] == "claude_code":
+            summary["update"] = note_update(ddir, server.ping())
+            summary["auto_update"] = ensure_auto_update()
         prune_cache(ddir)
     except Cancelled:
         summary["stopped"] = "cancelled"

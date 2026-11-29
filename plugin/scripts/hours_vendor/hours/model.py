@@ -3,7 +3,7 @@ import re
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 SOURCES = ("claude_code", "claude_ai", "chatgpt", "codex", "copilot", "other")
 ROLES = ("user", "assistant", "tool_result", "system")
 KINDS = (
@@ -290,7 +290,8 @@ def categorize_tool(name: Optional[str]) -> str:
     return "other"
 _TEST_CMD_RE = re.compile(r"\b(pytest|unittest|npm (run )?test|yarn test|pnpm test|go test|cargo test|jest|vitest|mocha|rspec|phpunit|mvn test|gradle test|make test|tox)\b")
 _GIT_CMD_RE = re.compile(r"(^|[;&|\s])git\s+(commit|push|merge|rebase|checkout|switch|pull)\b")
-def compute_signals(session: Session, idle_cutoff: timedelta = timedelta(minutes=5)) -> Dict[str, Any]:
+def compute_signals(session: Session, idle_cutoff: timedelta = timedelta(minutes=5), earlier_chats: int = 0
+                    ) -> Dict[str, Any]:
     main = session.turns
     everything = list(session.iter_turns(recursive=True))
     prompts = session.prompts()
@@ -341,12 +342,65 @@ def compute_signals(session: Session, idle_cutoff: timedelta = timedelta(minutes
         "active_minutes": session.active_time(idle_cutoff).total_seconds() / 60.0,
         "wall_minutes": (wall.total_seconds() / 60.0) if wall is not None else None,
         "tokens": asdict(tokens),
+        "est_tokens": session_estimate(session, earlier_chats),
         "estimated_cost_usd": round(session.estimated_cost_usd(recursive=True), 4),
         "background_launches": sum(1 for t in main if t.kind == "tool_call" and t.tool and (
             t.extra.get("background") or (t.tool.name or "").lower() in _BACKGROUND_NAMES)),
         "queued_prompts": sum(1 for t in main if t.is_human_input and t.extra.get("queued")),
         "active_spans": active_spans([t.timestamp for t in main if t.timestamp and not t.is_sidechain]),
     }
+EST_CHARS_PER_TOKEN = 4
+EST_CONTEXT_CAP_TOKENS = 128_000
+EST_BASE_SYSTEM_TOKENS = 2_000
+EST_MEMORY_TOKENS_PER_EARLIER_CHAT = 10
+EST_MEMORY_CAP_TOKENS = 3_000
+EST_IMAGE_TOKENS = 1_000
+EST_FILE_TOKENS = 2_000
+EST_FILE_CAP_TOKENS = 32_000
+def memory_tokens(earlier_chats: int) -> int:
+    return min(EST_MEMORY_CAP_TOKENS, max(0, int(earlier_chats)) * EST_MEMORY_TOKENS_PER_EARLIER_CHAT)
+def attachment_tokens(a: "Attachment") -> int:
+    if a.kind == "image":
+        return EST_IMAGE_TOKENS
+    if a.extracted_chars:
+        return min(EST_FILE_CAP_TOKENS, int(a.extracted_chars) // EST_CHARS_PER_TOKEN)
+    if a.size_bytes and str(a.mime or "").startswith("text/"):
+        return min(EST_FILE_CAP_TOKENS, int(a.size_bytes) // EST_CHARS_PER_TOKEN)
+    return EST_FILE_TOKENS if a.kind in ("file", "pasted_text") else 0
+def estimate_tokens(turns: Iterable[Tuple], *, earlier_chats: int = 0) -> Dict[str, int]:
+    cap = EST_CONTEXT_CAP_TOKENS
+    per_reply = EST_BASE_SYSTEM_TOKENS + memory_tokens(earlier_chats)
+    seen = 0.0
+    inp = out = 0.0
+    for t in turns:
+        role, chars = t[0], max(0, int(t[1] or 0))
+        extra = max(0, int(t[2] or 0)) if len(t) > 2 else 0
+        tok = chars / EST_CHARS_PER_TOKEN
+        if role == "thinking":
+            out += tok
+            continue
+        seen += extra
+        if role == "assistant":
+            inp += min(seen, cap) + per_reply
+            out += tok
+        seen += tok
+    return {"input": int(inp), "output": int(out)}
+def session_estimate(session: "Session", earlier_chats: int = 0) -> Optional[Dict[str, int]]:
+    if session.token_totals(recursive=True).total > 0:
+        return None
+    human = {id(t) for t in session.prompts()}
+    seq = []
+    for t in session.turns:
+        if not t.on_main_branch:
+            continue
+        if id(t) in human:
+            seq.append(("user", t.char_count, sum(attachment_tokens(a) for a in t.attachments)))
+        elif t.kind == "response":
+            seq.append(("assistant", t.char_count))
+        elif t.kind == "thinking":
+            seq.append(("thinking", t.char_count))
+    est = estimate_tokens(seq, earlier_chats=earlier_chats)
+    return est if est["input"] or est["output"] else None
 _BACKGROUND_NAMES = {"monitor", "schedulewakeup", "croncreate", "taskcreate", "remotetrigger"}
 SPAN_IDLE = timedelta(minutes=5)
 MAX_SPANS = 200

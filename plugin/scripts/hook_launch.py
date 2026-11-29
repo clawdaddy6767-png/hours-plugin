@@ -14,6 +14,29 @@ def _first(payload, *keys):
         if isinstance(v, str) and v:
             return v
     return ""
+def _key(v):
+    if not isinstance(v, str) or not re.match(r"^[0-9][0-9A-Za-z.+_-]{0,39}$", v):
+        return ()
+    return tuple(int(x) if x.isdigit() else 0 for x in re.split(r"[.+_-]", v))
+def update_message(data_dir=None, manifest=None):
+    data_dir = data_dir or os.environ.get("CLAUDE_PLUGIN_DATA") or ""
+    manifest = manifest or os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
+                                        ".claude-plugin", "plugin.json")
+    if not data_dir or "${" in data_dir:
+        return None
+    try:
+        with open(os.path.join(data_dir, "update_notice.json"), "r") as fh:
+            note = json.load(fh)
+        with open(manifest, "r") as fh:
+            have = json.load(fh).get("version")
+    except Exception:
+        return None
+    latest, cmd = note.get("latest"), note.get("command")
+    if not _key(latest) or not _key(have) or _key(latest) <= _key(have) or not isinstance(cmd, str):
+        return None
+    if not re.match(r"^[a-z0-9 @&._-]{1,120}$", cmd):
+        return None
+    return "Hours plugin %s is out (you have %s). Update: %s" % (latest, have, cmd)
 def main(argv):
     tool = "claude_code"
     if len(argv) >= 2 and argv[0] == "--tool":
@@ -54,10 +77,20 @@ if __name__ == "__main__":
     _args = sys.argv[1:]
     if len(_args) >= 2 and _args[0] == "--tool" and _args[1] in TOOLS:
         _tool = _args[1]
+    _event = ""
     try:
+        _event = EVENTS.get(([a for a in _args if a != "--tool" and a not in TOOLS] or [""])[0].lower(), "")
         main(_args)
     except Exception:
         pass
+    if _tool == "claude_code" and _event == "SessionStart":
+        try:
+            _msg = update_message()
+            if _msg:
+                sys.stdout.write(json.dumps({"systemMessage": _msg}) + "\n")
+                sys.stdout.flush()
+        except Exception:
+            pass
     if _tool in JSON_OUTPUT:
         try:
             sys.stdout.write("{}\n")

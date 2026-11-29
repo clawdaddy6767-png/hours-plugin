@@ -62,7 +62,9 @@ def _file_attachments(meta: Dict[str, Any]) -> List[Attachment]:
         if isinstance(a, dict):
             size = a.get("size")
             mime = a.get("mime_type") or a.get("mimeType")
+            ftok = a.get("file_token_size")
             out.append(Attachment(name=a.get("name"), mime=mime, size_bytes=size if isinstance(size, int) else None,
+                                  extracted_chars=ftok * 4 if isinstance(ftok, int) and ftok > 0 else None,
                                   kind="image" if str(mime or "").startswith("image/") else "file"))
     return out
 def _tree(mapping: Dict[str, Any], current: Optional[str]) -> Tuple[List[str], set, Dict[str, int]]:
