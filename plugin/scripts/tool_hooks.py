@@ -377,6 +377,8 @@ def _show(path: str) -> str:
     return "~" + path[len(home):] if path.startswith(home + os.sep) else path
 def add_all(scripts: str, out=None) -> int:
     out = out or sys.stdout
+    if os.name == "nt":
+        return 0
     found = [s for s in SPECS if s.installed()]
     if not found:
         return 0

@@ -18,6 +18,10 @@ gives you one line. Paste it into a terminal and press Enter. It adds this plugi
 (`claude plugin marketplace add clawdaddy6767-png/hours-plugin`), installs it and connects this computer to your Hours
 account. On a computer without Claude Code, the same line runs the collector directly.
 
+On Windows the page gives a PowerShell line instead. It installs `hours-windows`, the same plugin with Windows
+hooks, and puts the Python it runs on (python.org's embeddable package, checked against its published checksum)
+in the plugin's data folder.
+
 ## What it sends
 
 Your sessions from the tools above, with passwords and keys removed on your computer first: once when the line runs, then each time a Claude Code
@@ -30,3 +34,7 @@ agent, hook and MCP server names), never their contents.
 ## Stop sending
 
     claude plugin uninstall hours@hours
+
+On Windows:
+
+    claude plugin uninstall hours-windows@hours

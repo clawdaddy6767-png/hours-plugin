@@ -3,7 +3,6 @@ import argparse
 import dataclasses
 import datetime as _dt
 import errno
-import fcntl
 import gzip
 import hashlib
 import json
@@ -25,6 +24,11 @@ import urllib.parse
 import urllib.request
 import uuid
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+WINDOWS = os.name == "nt"
+if WINDOWS:
+    import msvcrt
+else:
+    import fcntl
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN_ROOT = os.path.dirname(HERE)
 VENDOR = os.path.join(HERE, "hours_vendor")
@@ -105,6 +109,77 @@ _HTTPS_HOST_RE = re.compile(r"^(?P<host>[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z
 _HTTP_LOCAL_RE = re.compile(r"^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$")
 log = logging.getLogger("hours.collector")
 RUNNING_TOOL = ["claude_code"]
+MAC_PLUGIN_ID = "hours@hours"
+WIN_PLUGIN_ID = "hours-windows@hours"
+PLUGIN_ID = WIN_PLUGIN_ID if WINDOWS else MAC_PLUGIN_ID
+DETACHED_PROCESS = 0x00000008
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+CREATE_NO_WINDOW = 0x08000000
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+def flock_nb(fh: Any) -> None:
+    if WINDOWS:
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+def funlock(fh: Any) -> None:
+    if WINDOWS:
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+def background_python() -> str:
+    exe = sys.executable or "/usr/bin/python3"
+    if WINDOWS and os.path.basename(exe).lower() == "python.exe":
+        w = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        if os.path.isfile(w):
+            return w
+    return exe
+def popen_detached(cmd: List[str], low_priority: bool = False) -> Any:
+    import subprocess
+    kw: Dict[str, Any] = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+                          "close_fds": True, "cwd": os.path.expanduser("~")}
+    if not WINDOWS:
+        kw["start_new_session"] = True
+        if low_priority and hasattr(os, "nice"):
+            kw["preexec_fn"] = lambda: os.nice(15)
+        return subprocess.Popen(cmd, **kw)
+    flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | (BELOW_NORMAL_PRIORITY_CLASS if low_priority else 0)
+    try:
+        return subprocess.Popen(cmd, creationflags=flags | CREATE_BREAKAWAY_FROM_JOB, **kw)
+    except OSError:
+        return subprocess.Popen(cmd, creationflags=flags, **kw)
+def lower_priority(n: int) -> None:
+    try:
+        if WINDOWS:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            k32.SetPriorityClass(k32.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS)
+        else:
+            os.nice(n)
+    except Exception:
+        pass
+def process_command(pid: int) -> str:
+    import subprocess
+    try:
+        if WINDOWS:
+            return subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                                   "(Get-CimInstance Win32_Process -Filter 'ProcessId=%d').CommandLine" % int(pid)],
+                                  capture_output=True, text=True, timeout=20, creationflags=CREATE_NO_WINDOW).stdout
+        return subprocess.run(["/bin/ps", "-o", "command=", "-p", str(int(pid))], capture_output=True, text=True,
+                              timeout=5).stdout
+    except Exception:
+        return ""
+def claude_app_dirs() -> List[str]:
+    import glob
+    out = [os.path.expanduser("~/Library/Application Support/Claude")]
+    if os.environ.get("APPDATA"):
+        out.append(os.path.join(os.environ["APPDATA"], "Claude"))
+    if os.environ.get("LOCALAPPDATA"):
+        out += sorted(glob.glob(os.path.join(glob.escape(os.environ["LOCALAPPDATA"]), "Packages", "Claude_*",
+                                             "LocalCache", "Roaming", "Claude")))
+    return out
 def _env_float(name: str, default: float) -> float:
     try:
         v = float(os.environ.get(name, ""))
@@ -295,18 +370,29 @@ def os_label() -> str:
     if s == "Darwin":
         v = platform.mac_ver()[0]
         return ("macOS " + v).strip()
+    if s == "Windows":
+        return windows_label(platform.release(), platform.version())
     return ("%s %s" % (s, platform.release())).strip()[:60]
+def windows_label(release: str, version: str) -> str:
+    try:
+        build = int(str(version).split(".")[2])
+    except (IndexError, ValueError):
+        build = 0
+    rel = "11" if str(release) in ("10", "11") and build >= 22000 else str(release or "").strip()
+    return ("Windows %s" % rel).strip()[:40]
 def transcript_roots() -> List[Tuple[str, str]]:
     roots: List[Tuple[str, str]] = []
     cfg = os.environ.get("CLAUDE_CONFIG_DIR")
     if cfg:
         roots.append((os.path.join(os.path.expanduser(cfg), "projects"), "claude_code"))
     roots.append((os.path.expanduser("~/.claude/projects"), "claude_code"))
-    cowork = os.path.expanduser("~/Library/Application Support/Claude/local-agent-mode-sessions")
-    if os.path.isdir(cowork):
-        base_depth = cowork.rstrip("/").count("/")
+    for app_dir in claude_app_dirs():
+        cowork = os.path.join(app_dir, "local-agent-mode-sessions")
+        if not os.path.isdir(cowork):
+            continue
+        base_depth = cowork.rstrip(os.sep).count(os.sep)
         for dirpath, dirnames, _files in os.walk(cowork):
-            if dirpath.count("/") - base_depth >= 6:
+            if dirpath.count(os.sep) - base_depth >= 6:
                 dirnames[:] = []
                 continue
             if os.path.basename(dirpath) == ".claude" and "projects" in dirnames:
@@ -344,13 +430,15 @@ class Candidate:
     def label(self) -> str:
         return self.key[:8] if self.tool == "claude_code" else self.key[:len(self.tool) + 9]
 SF_DATALESS = 0x40000000
+WIN_CLOUD_ONLY = 0x00001000 | 0x00040000 | 0x00400000
 EVICTED: Dict[str, int] = {"sessions": 0, "files": 0}
 def evicted(st_or_path: Any) -> bool:
     try:
         st = os.stat(st_or_path) if isinstance(st_or_path, str) else st_or_path
     except OSError:
         return False
-    return bool(getattr(st, "st_flags", 0) & SF_DATALESS)
+    return bool(getattr(st, "st_flags", 0) & SF_DATALESS) or bool(getattr(st, "st_file_attributes", 0)
+                                                                    & WIN_CLOUD_ONLY)
 def _session_dir_stats(session_dir: str) -> Tuple[int, int, float, bool]:
     n = total = 0
     newest = 0.0
@@ -1103,24 +1191,35 @@ def witness_hook(ddir: str, args: argparse.Namespace) -> None:
         if mode != "server" or server is None:
             return
         lockp = os.path.join(ddir, "witness.lock")
-        fd = os.open(lockp, os.O_WRONLY | os.O_CREAT, 0o600)
+        fd = os.open(lockp, os.O_WRONLY | os.O_CREAT | O_BINARY, 0o600)
         with os.fdopen(fd, "w") as lk:
             try:
-                fcntl.flock(lk.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                flock_nb(lk)
             except OSError:
                 return
             n = witness_once(ddir, server, tgt[0], tgt[1])
             log.info("witness %s: %d records reported", args.hook, n)
     except Exception:
         log_exc("witness")
+O_BINARY = getattr(os, "O_BINARY", 0)
 def write_atomic(path: str, data: bytes) -> None:
     tmp = path + ".tmp-%d" % os.getpid()
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_BINARY, 0o600)
     with os.fdopen(fd, "wb") as fh:
         fh.write(data)
         fh.flush()
         os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    replace_file(tmp, path)
+def replace_file(tmp: str, path: str) -> None:
+    tries = 6 if WINDOWS else 1
+    for i in range(tries):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            time.sleep(0.1 * (i + 1))
 class HttpStatus(Exception):
     def __init__(self, status: int, code: Optional[str] = None, retry_after: Optional[float] = None,
                  account_label: Optional[str] = None) -> None:
@@ -1333,20 +1432,14 @@ def _claude_json_paths() -> List[str]:
     return out
 def _cowork_json_paths() -> List[str]:
     import glob
-    bases = [os.path.expanduser("~/Library/Application Support/Claude")]
-    if os.environ.get("APPDATA"):
-        bases.append(os.path.join(os.environ["APPDATA"], "Claude"))
     out: List[str] = []
-    for b in bases:
+    for b in claude_app_dirs():
         out += sorted(glob.glob(os.path.join(glob.escape(b), "local-agent-mode-sessions", "*", "*", ".claude.json")))
     return out[:50]
 def _desktop_index_paths() -> List[str]:
     import glob
-    bases = [os.path.expanduser("~/Library/Application Support/Claude")]
-    if os.environ.get("APPDATA"):
-        bases.append(os.path.join(os.environ["APPDATA"], "Claude"))
     out: List[str] = []
-    for b in bases:
+    for b in claude_app_dirs():
         out += sorted(glob.glob(os.path.join(glob.escape(b), "claude-code-sessions", "*", "*", "local_*.json")))
     return out[:CC_DESKTOP_MAX_FILES]
 def _ms(v: Any) -> Optional[float]:
@@ -1486,7 +1579,9 @@ def cc_history_summary() -> Dict[str, Any]:
             "history": history_days(history_path()), "desktop": desktop_days()}
 MARKETPLACE = "hours"
 UPDATE_NOTICE = "update_notice.json"
-UPDATE_COMMAND = "claude plugin marketplace update hours && claude plugin update hours@hours"
+MAC_UPDATE_COMMAND = "claude plugin marketplace update hours && claude plugin update hours@hours"
+WIN_UPDATE_COMMAND = "claude plugin marketplace update hours; claude plugin update %s" % WIN_PLUGIN_ID
+UPDATE_COMMAND = WIN_UPDATE_COMMAND if WINDOWS else MAC_UPDATE_COMMAND
 def version_key(v: Any) -> Tuple[int, ...]:
     if not isinstance(v, str) or not re.match(r"^[0-9][0-9A-Za-z.+_-]{0,39}$", v):
         return ()
@@ -1863,21 +1958,16 @@ class TokenBucket:
 def acquire_full_lock(ddir: str) -> Optional[Any]:
     fh = open(os.path.join(ddir, FULL_LOCK), "a+")
     try:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        flock_nb(fh)
         return fh
     except OSError:
         fh.close()
         return None
 def start_full_worker(ddir: str, tool: str) -> bool:
-    import subprocess
-    cmd = [sys.executable or "/usr/bin/python3", "-I", "-B", os.path.join(HERE, "hours_collect.py"),
+    cmd = [background_python(), "-I", "-B", os.path.join(HERE, "hours_collect.py"),
            "--full-capture-worker", "--data-dir", ddir, "--tool", tool]
-    kw: Dict[str, Any] = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
-                          "close_fds": True, "start_new_session": True, "cwd": os.path.expanduser("~")}
-    if hasattr(os, "nice"):
-        kw["preexec_fn"] = lambda: os.nice(15)
     try:
-        subprocess.Popen(cmd, **kw)
+        popen_detached(cmd, low_priority=True)
         return True
     except Exception:
         log_exc("full worker start")
@@ -2017,10 +2107,7 @@ def _machine_key() -> str:
 def local_record_id(category: str) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, "hours-local/%s/%s" % (category, _machine_key())))
 def _desktop_bases() -> List[str]:
-    bases = [os.path.expanduser("~/Library/Application Support/Claude")]
-    if os.environ.get("APPDATA"):
-        bases.append(os.path.join(os.environ["APPDATA"], "Claude"))
-    return [b for b in bases if os.path.isdir(b)]
+    return [b for b in claude_app_dirs() if os.path.isdir(b)]
 class SqliteTable:
     def __init__(self, path: str, table: str, limit: int = 200000) -> None:
         self.path, self.table, self.limit = path, table, limit
@@ -2754,11 +2841,11 @@ def run_once(ddir: str, args: argparse.Namespace, trigger: str, server: Optional
 def acquire_lock(ddir: str) -> Optional[Any]:
     fh = open(os.path.join(ddir, "collector.lock"), "a+")
     try:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        flock_nb(fh)
         return fh
     except OSError as e:
         fh.close()
-        if e.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+        if WINDOWS or e.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
             return None
         raise
 def opt_in(ddir: str) -> None:
@@ -2816,6 +2903,10 @@ def found_lines(found: Dict[str, Any]) -> List[str]:
                      "skipped." % (n, "" if n == 1 else "s", "is" if n == 1 else "are", "it" if n == 1 else "them",
                                    "it is" if n == 1 else "they are"))
     return lines
+def repair_how(site: str, code: str) -> str:
+    if WINDOWS and CODE_RE.match(code or "") and normalize_site(site or ""):
+        return "paste this line: irm %s/w/%s?repair | iex" % (normalize_site(site), code)
+    return "paste the same line again with a space and the word repair added at the end."
 def cmd_pair(ddir: str, args: argparse.Namespace, started_at: Optional[str] = None, from_line: bool = False) -> int:
     started_at = started_at or _iso(_dt.datetime.now(_dt.timezone.utc))
     code = (args.pair or "").strip()
@@ -2874,8 +2965,7 @@ def cmd_pair(ddir: str, args: argparse.Namespace, started_at: Optional[str] = No
             if prev and not prev.get("revoked_at") and not repair:
                 who = _clean_label(prev.get("account_label"))
                 _say(["Hours: this computer is already connected to %s at %s. Nothing was changed." % (who, site),
-                      "To switch it to the account in your browser, paste the same line again with a space and the "
-                      "word repair added at the end."],
+                      "To switch it to the account in your browser, " + repair_how(site, code)],
                      {"paired": False, "error": "already_paired", "account_label": who, "site": site})
                 return 6
             for k in ("previous_token", "switch"):
@@ -2887,8 +2977,7 @@ def cmd_pair(ddir: str, args: argparse.Namespace, started_at: Optional[str] = No
             who = e.account_label or "another Hours account"
             log.info("pairing refused: this computer is connected to another signed-up account")
             _say(["Hours: this computer is connected to %s, so nothing was changed. Your code was not used." % who,
-                  "To move this computer to the account in your browser, paste the same line again with a space "
-                  "and the word repair added at the end." if from_line else
+                  "To move this computer to the account in your browser, " + repair_how(site, code) if from_line else
                   "To move this computer to the new account, run the same connect line again with repair added."],
                  {"paired": False, "error": "paired_elsewhere", "account_label": who, "site": site})
             return 6
@@ -3038,7 +3127,10 @@ def release_lock(lock: Optional[Any]) -> None:
     if lock is None:
         return
     try:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        funlock(lock)
+    except Exception:
+        pass
+    try:
         lock.close()
     except Exception:
         pass
@@ -3058,9 +3150,7 @@ def _stop_older_run(ddir: str) -> Optional[Any]:
     try:
         with open(os.path.join(ddir, PID_FILE)) as fh:
             pid = int(fh.read().strip() or "0")
-        import subprocess
-        cmd = subprocess.run(["/bin/ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
-                             timeout=5).stdout
+        cmd = process_command(pid) if pid > 1 else ""
         if pid > 1 and pid != os.getpid() and "hours_collect.py" in cmd:
             import signal
             os.kill(pid, signal.SIGTERM)
@@ -3069,21 +3159,18 @@ def _stop_older_run(ddir: str) -> Optional[Any]:
         pass
     return wait_lock(ddir, 10)
 LINE_LOCK_WAIT = 60
-STOP_HINT = "To stop sending: claude plugin uninstall hours@hours"
-def line_data_dir() -> str:
+STOP_HINT = "To stop sending: claude plugin uninstall %s" % PLUGIN_ID
+def line_data_dir(here: Optional[str] = None, sep: str = os.sep) -> str:
     if os.environ.get("CLAUDE_PLUGIN_DATA"):
         return os.environ["CLAUDE_PLUGIN_DATA"]
-    parts = HERE.split(os.sep)
+    parts = (here or HERE).split(sep)
     if len(parts) >= 7 and parts[-1] == "scripts" and parts[-5] == "cache" and parts[-6] == "plugins":
-        return os.sep.join(parts[:-5] + ["data", re.sub(r"[^A-Za-z0-9_-]", "-", parts[-3] + "@" + parts[-4])])
+        return sep.join(parts[:-5] + ["data", re.sub(r"[^A-Za-z0-9_-]", "-", parts[-3] + "@" + parts[-4])])
     cfg = os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
-    return os.path.join(cfg, "plugins", "data", "hours-hours")
+    return os.path.join(cfg, "plugins", "data", re.sub(r"[^A-Za-z0-9_-]", "-", PLUGIN_ID))
 def spawn_pass(ddir: str) -> None:
-    import subprocess
-    subprocess.Popen([sys.executable or "/usr/bin/python3", "-I", "-B", os.path.join(HERE, "hours_collect.py"),
-                      "--data-dir", ddir, "--line-pass"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True,
-                     cwd=os.path.expanduser("~"))
+    popen_detached([background_python(), "-I", "-B", os.path.join(HERE, "hours_collect.py"),
+                    "--data-dir", ddir, "--line-pass"])
 def cmd_line(args: argparse.Namespace) -> int:
     vals = [str(v) for v in (args.line or [])]
     repair = bool(vals) and vals[-1].strip().lower() == "repair"
@@ -3328,6 +3415,12 @@ def stop_throttled(ddir: str) -> bool:
     return False
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
+    if WINDOWS:
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.reconfigure(errors="replace")
+            except Exception:
+                pass
     os.umask(0o077)
     RUNNING_TOOL[0] = args.tool
     if args.add_hooks or args.uninstall:
@@ -3385,10 +3478,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(json.dumps({"error": reason}))
         return 0
     if args.hook:
-        try:
-            os.nice(10)
-        except OSError:
-            pass
+        lower_priority(10)
     trigger = args.hook or "manual"
     lock = wait_lock(ddir, 0)
     waited = False

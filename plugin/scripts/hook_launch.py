@@ -3,6 +3,10 @@ import os
 import re
 import subprocess
 import sys
+WINDOWS = os.name == "nt"
+DETACHED_PROCESS = 0x00000008
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 _SID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 TOOLS = ("claude_code", "codex", "gemini_cli", "antigravity", "copilot_cli", "cursor")
 JSON_OUTPUT = ("gemini_cli", "antigravity")
@@ -34,7 +38,7 @@ def update_message(data_dir=None, manifest=None):
     latest, cmd = note.get("latest"), note.get("command")
     if not _key(latest) or not _key(have) or _key(latest) <= _key(have) or not isinstance(cmd, str):
         return None
-    if not re.match(r"^[a-z0-9 @&._-]{1,120}$", cmd):
+    if not re.match(r"^[a-z0-9 @&;._-]{1,120}$", cmd):
         return None
     return "Hours plugin %s is out (you have %s). Update: %s" % (latest, have, cmd)
 def main(argv):
@@ -55,23 +59,32 @@ def main(argv):
     tpath = _first(payload, "transcript_path", "transcriptPath")
     detail = _first(payload, "reason", "source", "terminationReason", "stopReason").lower()
     collector = os.path.join(os.path.dirname(os.path.realpath(__file__)), "hours_collect.py")
-    cmd = [sys.executable or "/usr/bin/python3", "-I", "-B", collector, "--hook", event, "--tool", tool]
+    cmd = [background_python(), "-I", "-B", collector, "--hook", event, "--tool", tool]
     if _SID_RE.match(sid):
         cmd += ["--hook-session", sid]
     if tpath.endswith(".jsonl") and os.path.isabs(tpath) and "\n" not in tpath:
         cmd += ["--hook-transcript", tpath]
     if re.match(r"^[a-z_]{1,40}$", detail):
         cmd += ["--hook-detail", detail]
-    subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        close_fds=True,
-        start_new_session=True,
-        cwd=os.path.expanduser("~"),
-    )
+    detach(cmd)
     return tool
+def background_python():
+    exe = sys.executable or "/usr/bin/python3"
+    if WINDOWS and os.path.basename(exe).lower() == "python.exe":
+        w = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        if os.path.isfile(w):
+            return w
+    return exe
+def detach(cmd):
+    kw = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "close_fds": True,
+          "cwd": os.path.expanduser("~")}
+    if not WINDOWS:
+        return subprocess.Popen(cmd, start_new_session=True, **kw)
+    flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    try:
+        return subprocess.Popen(cmd, creationflags=flags | CREATE_BREAKAWAY_FROM_JOB, **kw)
+    except OSError:
+        return subprocess.Popen(cmd, creationflags=flags, **kw)
 if __name__ == "__main__":
     _tool = "claude_code"
     _args = sys.argv[1:]

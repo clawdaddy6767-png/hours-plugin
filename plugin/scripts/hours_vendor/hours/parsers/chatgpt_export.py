@@ -232,6 +232,7 @@ def conversation_to_session(conv: Dict[str, Any], *, keep_text: bool = True,
         "message_count": sum(roles.values()), "roles": roles, "tree": counts,
         "edit_branch_points": edits, "regenerate_branch_points": regens,
         "default_model_slug": default_model, "gizmo": bool(conv.get("gizmo_id")),
+        "project_id": conv["gizmo_id"] if str(conv.get("gizmo_id") or "").startswith("g-p-") else None,
         "is_archived": conv.get("is_archived"), "id_was_uuid": as_uuid(raw_id, "x") == str(raw_id or "").lower(),
     })
     if unknown:
