@@ -9,13 +9,13 @@
       "name": "hours",
       "source": "./plugin",
       "description": "Connects Claude Code to your Hours account and sends your AI coding sessions for skill scoring, with passwords, keys and personal details removed first.",
-      "version": "0.9.7"
+      "version": "0.9.8"
     },
     {
       "name": "hours-windows",
       "source": "./plugin-windows",
       "description": "Connects Claude Code to your Hours account and sends your AI coding sessions for skill scoring, with passwords, keys and personal details removed first. For Windows.",
-      "version": "0.9.7"
+      "version": "0.9.8"
     }
   ]
 }

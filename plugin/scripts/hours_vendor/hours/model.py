@@ -288,6 +288,46 @@ def categorize_tool(name: Optional[str]) -> str:
         if n in names:
             return cat
     return "other"
+DIFF_LINES_CAP = 20_000
+def text_lines(text: Any) -> int:
+    return len(text.splitlines()) if isinstance(text, str) and text else 0
+def diff_lines_added(old: Any, new: Any) -> int:
+    import difflib
+    a = old.splitlines() if isinstance(old, str) else []
+    b = new.splitlines() if isinstance(new, str) else []
+    if not b:
+        return 0
+    if not a:
+        return len(b)
+    if len(a) > DIFF_LINES_CAP and len(b) > DIFF_LINES_CAP:
+        return max(0, len(b) - len(a))
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    return sum(j2 - j1 for tag, _i1, _i2, j1, j2 in sm.get_opcodes() if tag in ("replace", "insert"))
+def edit_lines_added(name: Any, inp: Any) -> int:
+    if not isinstance(inp, dict):
+        return 0
+    n = str(name or "").lower()
+    if n == "write":
+        return text_lines(inp.get("content"))
+    if n == "edit":
+        return diff_lines_added(inp.get("old_string"), inp.get("new_string"))
+    if n == "multiedit":
+        return sum(diff_lines_added(e.get("old_string"), e.get("new_string"))
+                   for e in inp.get("edits") or [] if isinstance(e, dict))
+    return 0
+def patch_lines_added(patch: Any) -> int:
+    if not isinstance(patch, str):
+        return 0
+    return sum(1 for ln in patch.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
+def call_lines(session: "Session") -> List[Tuple[Optional[str], int]]:
+    turns = list(session.iter_turns(recursive=True))
+    failed = {t.tool.id for t in turns
+              if t.kind == "tool_result" and t.tool and t.tool.id and (t.tool.is_error or t.tool.is_rejected)}
+    return [(t.tool.id, int(t.extra.get("lines_added") or 0)) for t in turns
+            if t.kind == "tool_call" and t.tool and t.extra.get("lines_added")
+            and not (t.tool.id and t.tool.id in failed)]
+def session_lines_added(session: "Session") -> int:
+    return sum(n for _id, n in call_lines(session))
 _TEST_CMD_RE = re.compile(r"\b(pytest|unittest|npm (run )?test|yarn test|pnpm test|go test|cargo test|jest|vitest|mocha|rspec|phpunit|mvn test|gradle test|make test|tox)\b")
 _GIT_CMD_RE = re.compile(r"(^|[;&|\s])git\s+(commit|push|merge|rebase|checkout|switch|pull)\b")
 def compute_signals(session: Session, idle_cutoff: timedelta = timedelta(minutes=5), earlier_chats: int = 0
@@ -348,6 +388,7 @@ def compute_signals(session: Session, idle_cutoff: timedelta = timedelta(minutes
             t.extra.get("background") or (t.tool.name or "").lower() in _BACKGROUND_NAMES)),
         "queued_prompts": sum(1 for t in main if t.is_human_input and t.extra.get("queued")),
         "active_spans": active_spans([t.timestamp for t in main if t.timestamp and not t.is_sidechain]),
+        "lines_added": session_lines_added(session),
     }
 EST_CHARS_PER_TOKEN = 4
 EST_CONTEXT_CAP_TOKENS = 128_000

@@ -3,7 +3,7 @@ import os
 import re
 from datetime import datetime
 from typing import Any, Dict, Iterator, List, Optional, Tuple
-from ..model import Attachment, Session, Tokens, Turn, parse_ts
+from ..model import Attachment, Session, Tokens, Turn, parse_ts, patch_lines_added
 from ._common import (DEFAULT_TOOL_RESULT_CHARS, background_requested, as_uuid, bump, encode_project_dir, iter_jsonl, json_size, make_tool,
                       open_binary, parse_args, set_command, set_text, ZstdUnavailable)
 SOURCE = "codex"
@@ -68,6 +68,17 @@ def _content_text(content: Any) -> Tuple[str, List[Attachment]]:
 def _patch_summary(patch: str) -> str:
     files = re.findall(r"^\*\*\* (?:Update|Add|Delete) File: (.+)$", patch or "", re.M)
     return ("files=" + ",".join(f.strip() for f in files))[:300] if files else "patch"
+_PATCH_RE = re.compile(r"\*\*\* Begin Patch\n.*?(?:\n\*\*\* End Patch|\Z)", re.S)
+def _shell_patch(args: Any) -> str:
+    a = parse_args(args)
+    cmd = (a.get("command") if a.get("command") is not None else a.get("cmd")) if isinstance(a, dict) else None
+    if isinstance(cmd, list) and cmd and all(isinstance(x, str) for x in cmd):
+        if os.path.basename(cmd[0]) == "apply_patch" and len(cmd) >= 2:
+            return cmd[1]
+        cmd = cmd[-1] if len(cmd) >= 3 and cmd[1] in ("-lc", "-c") else " ".join(cmd)
+    if isinstance(cmd, str) and "apply_patch" in cmd:
+        return "\n".join(m.group(0) for m in _PATCH_RE.finditer(cmd))
+    return ""
 def _shell_summary(args: Any) -> Optional[str]:
     a = parse_args(args)
     if isinstance(a, dict):
@@ -292,10 +303,12 @@ class _Parser:
     def on_call(self, it: str, p: Dict[str, Any], ts: Any) -> None:
         call_id = str(p.get("call_id") or p.get("id") or "") or None
         bg = False
+        added = 0
         if it == "local_shell_call":
             action = p.get("action") if isinstance(p.get("action"), dict) else {}
             tool = make_tool("local_shell", call_id=call_id)
             tool.input_summary = _shell_summary({"command": action.get("command")})
+            added = patch_lines_added(_shell_patch({"command": action.get("command")}))
             size = json_size(action)
         elif it == "web_search_call":
             action = p.get("action") if isinstance(p.get("action"), dict) else {}
@@ -307,23 +320,29 @@ class _Parser:
             tool = make_tool(name, call_id=call_id)
             tool.input_summary = _patch_summary(raw) if name == "apply_patch" and isinstance(raw, str) \
                 else make_tool(name, args=raw).input_summary
+            added = patch_lines_added(raw) if name == "apply_patch" else 0
             size = json_size(raw)
         else:
             name = str(p.get("name") or it)
             args = p.get("arguments") if p.get("arguments") is not None else p.get("input")
             tool = make_tool(name, call_id=call_id, args=args)
             bg = background_requested(args)
+            added = 0
             if tool.category == "shell":
                 tool.input_summary = _shell_summary(args) or tool.input_summary
+                added = patch_lines_added(_shell_patch(args))
             if name == "apply_patch":
                 a = parse_args(args)
                 patch = a.get("input") if isinstance(a, dict) else (a if isinstance(a, str) else "")
                 tool.input_summary = _patch_summary(patch if isinstance(patch, str) else "")
+                added = patch_lines_added(patch)
             size = json_size(args)
         t = self.turn("assistant", "tool_call", ts)
         t.tool = tool
         if bg:
             t.extra["background"] = True
+        if added:
+            t.extra["lines_added"] = added
         t.char_count = size
         if call_id:
             self.calls[call_id] = t

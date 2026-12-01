@@ -19,7 +19,16 @@ class ExportBundle:
     manifest: Optional[Dict[str, Any]] = None
     files_seen: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
-def iter_json_items(fh: IO[bytes], chunk_size: int = 1 << 20) -> Iterator[Any]:
+class ItemTooLarge(ValueError):
+    pass
+def max_item_chars() -> int:
+    try:
+        v = float((os.environ.get("HOURS_EXPORT_ITEM_MB") or "").strip() or 50)
+    except ValueError:
+        v = 50.0
+    return int((v if v > 0 else 50.0) * 1000 * 1000)
+def iter_json_items(fh: IO[bytes], chunk_size: int = 1 << 20, max_item: Optional[int] = None) -> Iterator[Any]:
+    max_item = max_item_chars() if max_item is None else int(max_item)
     dec = codecs.getincrementaldecoder("utf-8-sig")(errors="replace")
     jd = json.JSONDecoder()
     buf = ""
@@ -44,7 +53,10 @@ def iter_json_items(fh: IO[bytes], chunk_size: int = 1 << 20) -> Iterator[Any]:
             return
     if buf[0] == "{":
         while fill():
-            pass
+            if len(buf) > 2 * max_item:
+                raise ItemTooLarge("object")
+        if len(buf) > 2 * max_item:
+            raise ItemTooLarge("object")
         obj = json.loads(buf)
         if isinstance(obj, dict) and isinstance(obj.get("conversations"), list) and "chat_messages" not in obj:
             for x in obj["conversations"]:
@@ -69,8 +81,13 @@ def iter_json_items(fh: IO[bytes], chunk_size: int = 1 << 20) -> Iterator[Any]:
         try:
             obj, end = jd.raw_decode(buf, pos)
         except ValueError:
-            if not fill():
+            if eof:
                 raise
+            if len(buf) - pos > max_item:
+                raise ItemTooLarge("item")
+            target = min(2 * max(len(buf) - pos, chunk_size), max_item + 1)
+            while len(buf) - pos < target and fill():
+                pass
             continue
         yield obj
         buf, pos = buf[end:], 0
