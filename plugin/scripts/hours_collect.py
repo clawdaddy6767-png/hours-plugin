@@ -3043,7 +3043,7 @@ def cmd_pair(ddir: str, args: argparse.Namespace, started_at: Optional[str] = No
     if found["sessions_found"]:
         lines.extend(found_lines(found))
         if not from_line:
-            lines.append("Nothing has been sent yet. Passwords, keys and personal details are removed on this "
+            lines.append("Nothing has been sent yet. Passwords and keys are removed on this "
                          "computer first.")
     else:
         lines.extend(found_lines(found))

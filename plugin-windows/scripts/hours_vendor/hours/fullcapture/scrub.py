@@ -10,8 +10,8 @@ NO_SCRUB_KEYS = frozenset({
     "stop_sequence", "version", "gitBranch", "cwd", "userType", "isSidechain", "isMeta", "agentId", "slug",
     "parent_tool_use_id", "promptId", "sourceToolAssistantUUID", "logicalParentUuid", "entrypoint", "subtype",
     "level", "name", "signature", "media_type", "encoding",
-    "hours_bytes",
 })
+BINARY_KEY = "hours_bytes"
 _PROVIDER = [(k, pat) for k, pat in _p.SECRET_PATTERNS if k in _p.PROVIDER_KINDS or k in ("JWT", "CONN_STRING")]
 _URL_CRED = dict(_p.SECRET_PATTERNS)["URL_CREDENTIALS"]
 _KEY_SEGS = frozenset({
@@ -110,9 +110,21 @@ class FullScrubber(_p.Scrubber):
         if isinstance(obj, list):
             return [self.scrub_tree(v) for v in obj]
         if isinstance(obj, dict):
+            if BINARY_KEY in obj:
+                self._count("attachment")
+                n = obj.get("bytes")
+                return {"hours_skipped": "binary", "bytes": n if isinstance(n, int) and not isinstance(n, bool) else None}
             return {k: (v if k in NO_SCRUB_KEYS else self.scrub_tree(v)) for k, v in obj.items()}
         return obj
+    def _attachment(self, m: "re.Match") -> str:
+        v = m.group(0)
+        self._count("attachment")
+        return self._tier("ATTACHMENT", "%d:%s" % (len(v), v[:64]))
     def _full(self, text: str) -> str:
+        if "base64," in text:
+            text = _p.DATA_URI_RE.sub(self._attachment, text)
+        if len(text) >= 400 and max(map(len, text.split())) >= 400:
+            text = _p.B64_BLOB_RE.sub(self._attachment, text)
         if "-----BEGIN" in text:
             text = self._provider_sub(text, "PRIVATE_KEY", dict(_p.SECRET_PATTERNS)["PRIVATE_KEY"])
         for kind, pat in _PROVIDER:

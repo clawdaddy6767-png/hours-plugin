@@ -2,7 +2,7 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 from ..grader.health import RESTRICTED_PH, health_text
 REMOVED = {"hours_removed": True}
-VERSION = "segments-1"
+VERSION = "segments-2"
 _CC_SYSTEM_PREFIXES = ("<local-command-stdout>", "<local-command-stderr>", "<local-command-caveat>", "<bash-stdout>",
                        "<bash-stderr>", "<task-notification>",
                        "This session is being continued from a previous conversation")
@@ -147,3 +147,6 @@ def remove_segments(records: Iterable[Any], kind: str) -> Tuple[List[Any], int]:
         out.extend(seg.feed(r))
     out.extend(seg.close())
     return out, seg.removed
+def check_record(rec: Any) -> Tuple[Any, int]:
+    out, removed = remove_segments([rec], "line")
+    return (out[0] if out else dict(REMOVED)), removed

@@ -1,5 +1,4 @@
 from __future__ import annotations
-import base64
 import gzip
 import re
 import hashlib
@@ -96,7 +95,7 @@ def file_records(path: str, max_bytes: int = FILE_MAX_BYTES) -> Iterator[Tuple[A
             for i, chunk in enumerate(chunks):
                 yield {"hours_text": chunk}, (len(data) if i == 0 else 0)
             return
-    yield {"hours_bytes": base64.b64encode(data).decode("ascii"), "bytes": len(data)}, len(data)
+    yield {"hours_skipped": "binary", "bytes": len(data)}, len(data)
 def _lines(path: str) -> Iterator[Tuple[Any, int]]:
     if path.endswith(".zst"):
         data = decompress("zstd", open(path, "rb").read())
@@ -173,7 +172,9 @@ def build_claude_code(main_path: str, *, session_id: str, revision: int, collect
         if role == "meta":
             obj, size = _whole_json(path)
             total += size
-            body.append(dumps(sc.scrub_tree(obj)))
+            kept, rm = health_raw.check_record(sc.scrub_tree(obj))
+            body.append(dumps(kept))
+            removed += rm
             n = 1
         else:
             seg = health_raw.Segmenter("claude_code")
@@ -262,9 +263,16 @@ def _chat_messages(conv: Dict[str, Any]) -> Tuple[str, List[Any]]:
         nodes.sort(key=lambda n: (n["message"].get("create_time") or 0))
         return "mapping", nodes
     return "", []
+CHAT_TITLE_KEYS = ("name", "summary", "title")
+def _clear_titles(obj: Dict[str, Any], any_removed: bool) -> None:
+    for k in CHAT_TITLE_KEYS:
+        v = obj.get(k)
+        if isinstance(v, str) and v and (any_removed or health_raw.health_text(v) or health_raw._has_restricted(v)):
+            obj[k] = ""
 def remove_chat_health(obj: Dict[str, Any]) -> int:
     kind, msgs = _chat_messages(obj)
     if not kind:
+        _clear_titles(obj, False)
         return 0
     seg = health_raw.Segmenter("chat")
     items = [m["message"] if kind == "mapping" else m for m in msgs]
@@ -281,6 +289,7 @@ def remove_chat_health(obj: Dict[str, Any]) -> int:
             for node in msgs:
                 if id(node["message"]) not in kept_ids:
                     node["message"] = dict(health_raw.REMOVED)
+    _clear_titles(obj, bool(seg.removed))
     return seg.removed
 def build_conversation(conv: Dict[str, Any], *, source: str, session_id: str, revision: int = 1,
                        collector: Dict[str, Any], captured_at: Optional[str] = None,
@@ -319,6 +328,10 @@ def pack_lines(*, source: str, session_id: str, revision: int, collector: Dict[s
         if role == "meta":
             obj, _n = _whole_json(path)
             yield (dumps(obj) + "\n").encode("utf-8")
+            continue
+        if role in ROLE_KIND:
+            for rec, _n in file_records(path):
+                yield (dumps(rec) + "\n").encode("utf-8")
             continue
         stream = io.BytesIO(decompress("zstd", open(path, "rb").read())) if path.endswith(".zst") else open(path, "rb")
         try:
