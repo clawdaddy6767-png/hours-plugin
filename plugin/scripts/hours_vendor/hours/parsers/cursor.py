@@ -24,6 +24,53 @@ def cursor_home() -> str:
     return os.path.expanduser("~/.cursor")
 def _ms(v: Any) -> Optional[float]:
     return _sqlite.to_epoch(v)
+def _conv_headers(conn: Any, composer_id: str, doc: Dict[str, Any]) -> List[Dict[str, Any]]:
+    heads = doc.get("fullConversationHeadersOnly")
+    if isinstance(heads, list) and heads:
+        return [h for h in heads if isinstance(h, dict) and h.get("bubbleId")]
+    row = next(iter(_sqlite.rows(conn, "select value from cursorDiskKV where key = ?",
+                                 ("composerConvHeaders:" + composer_id,))), None)
+    heads = _sqlite.loads(row[0]) if row else None
+    if isinstance(heads, list) and heads:
+        return [h for h in heads if isinstance(h, dict) and h.get("bubbleId")]
+    prefix = "bubbleId:%s:" % composer_id
+    lo, hi = _sqlite.prefix_range(prefix)
+    found: List[Tuple[float, int, Dict[str, Any]]] = []
+    for i, (key, value) in enumerate(_sqlite.rows(
+            conn, "select key, value from cursorDiskKV where key >= ? and key < ?", (lo, hi))):
+        b = _sqlite.loads(value)
+        if isinstance(b, dict):
+            ts = _ms(b.get("createdAt") if b.get("createdAt") is not None else b.get("startedAtMs"))
+            found.append((ts if ts is not None else 0.0, i, {"bubbleId": str(key)[len(prefix):], "type": b.get("type")}))
+    return [h for _t, _i, h in sorted(found, key=lambda x: (x[0], x[1]))]
+def _composer_ids(conn: Any) -> List[str]:
+    ids: List[str] = []
+    seen = set()
+    def add(i: Any) -> None:
+        if isinstance(i, str) and i and i not in seen:
+            seen.add(i)
+            ids.append(i)
+    lo, hi = _sqlite.prefix_range("composerData:")
+    for (key,) in _sqlite.rows(conn, "select key from cursorDiskKV where key >= ? and key < ?", (lo, hi)):
+        add(str(key)[len("composerData:"):])
+    if "composerHeaders" in _sqlite.tables(conn):
+        for (cid,) in _sqlite.rows(conn, "select composerId from composerHeaders"):
+            add(cid)
+    lo, hi = _sqlite.prefix_range("composerConvHeaders:")
+    for (key,) in _sqlite.rows(conn, "select key from cursorDiskKV where key >= ? and key < ?", (lo, hi)):
+        add(str(key)[len("composerConvHeaders:"):])
+    return ids
+def _header_row(conn: Any, composer_id: str) -> Dict[str, Any]:
+    if "composerHeaders" not in _sqlite.tables(conn):
+        return {}
+    row = next(iter(_sqlite.rows(conn, "select createdAt, lastUpdatedAt, isSubagent from composerHeaders "
+                                       "where composerId = ?", (composer_id,))), None)
+    return {"createdAt": row[0], "lastUpdatedAt": row[1], "isSubagent": row[2]} if row else {}
+def _composer_doc(conn: Any, composer_id: str) -> Dict[str, Any]:
+    row = next(iter(_sqlite.rows(conn, "select value from cursorDiskKV where key = ?",
+                                 ("composerData:" + composer_id,))), None)
+    doc = _sqlite.loads(row[0]) if row else None
+    return doc if isinstance(doc, dict) else {}
 def composer_refs(path: Optional[str] = None) -> List[Dict[str, Any]]:
     path = path or db_path()
     out: List[Dict[str, Any]] = []
@@ -35,19 +82,20 @@ def composer_refs(path: Optional[str] = None) -> List[Dict[str, Any]]:
         return out
     if "cursorDiskKV" not in _sqlite.tables(conn):
         return out
-    lo, hi = _sqlite.prefix_range("composerData:")
-    for key, value in _sqlite.rows(conn, "select key, value from cursorDiskKV where key >= ? and key < ?", (lo, hi)):
-        doc = _sqlite.loads(value)
-        if not isinstance(doc, dict):
-            continue
-        heads = doc.get("fullConversationHeadersOnly")
+    for cid in _composer_ids(conn):
+        doc = _composer_doc(conn, cid)
+        hdr = _header_row(conn, cid)
         inline = doc.get("conversation")
-        n = len(heads) if isinstance(heads, list) else (len(inline) if isinstance(inline, list) else 0)
-        created = _ms(doc.get("createdAt"))
-        if not n or created is None:
+        n = len(_conv_headers(conn, cid, doc)) or (len(inline) if isinstance(inline, list) else 0)
+        if not n:
             continue
-        out.append({"id": str(key)[len("composerData:"):], "path": path, "created": created,
-                    "updated": _ms(doc.get("lastUpdatedAt")) or created, "messages": n})
+        stamps = [t for t in (_ms(doc.get("createdAt")), _ms(hdr.get("createdAt"))) if t is not None]
+        created = stamps[0] if stamps else None
+        if created is None:
+            continue
+        upd = [t for t in (_ms(doc.get("lastUpdatedAt")), _ms(hdr.get("lastUpdatedAt"))) if t is not None]
+        out.append({"id": cid, "path": path, "created": created, "updated": upd[0] if upd else created,
+                    "messages": n})
     return out
 def transcript_files(home: Optional[str] = None) -> List[Tuple[str, str]]:
     root = os.path.join(home or cursor_home(), "projects")
@@ -103,17 +151,16 @@ def _tokens(b: Dict[str, Any]) -> Optional[Tokens]:
 def parse_cursor_composer(path: str, composer_id: str, *, keep_text: bool = True,
                           tool_result_chars: Optional[int] = DEFAULT_TOOL_RESULT_CHARS) -> Session:
     conn = _sqlite.snapshot(path)
-    doc = next((_sqlite.loads(v) for (v,) in _sqlite.rows(
-        conn, "select value from cursorDiskKV where key = ?", ("composerData:" + composer_id,))), None)
-    doc = doc if isinstance(doc, dict) else {}
+    doc = _composer_doc(conn, composer_id)
+    hdr = _header_row(conn, composer_id)
     s = Session(id=as_uuid(composer_id, SOURCE, composer_id), source=SOURCE)
-    s.started_at = parse_ts(doc.get("createdAt"))
-    s.ended_at = parse_ts(doc.get("lastUpdatedAt")) or s.started_at
+    s.started_at = parse_ts(doc.get("createdAt")) or parse_ts(hdr.get("createdAt"))
+    s.ended_at = parse_ts(doc.get("lastUpdatedAt")) or parse_ts(hdr.get("lastUpdatedAt")) or s.started_at
     mc = doc.get("modelConfig") if isinstance(doc.get("modelConfig"), dict) else {}
     model = mc.get("modelName") if isinstance(mc.get("modelName"), str) else None
-    heads = doc.get("fullConversationHeadersOnly")
+    heads = _conv_headers(conn, composer_id, doc)
     bubbles: List[Tuple[str, Optional[int], Dict[str, Any]]] = []
-    if isinstance(heads, list) and heads:
+    if heads:
         for h in heads:
             if not isinstance(h, dict) or not h.get("bubbleId"):
                 continue
@@ -139,7 +186,7 @@ def parse_cursor_composer(path: str, composer_id: str, *, keep_text: bool = True
         return t
     for bid, btype, b in bubbles:
         bump(types, str(btype))
-        ts = b.get("createdAt")
+        ts = b.get("createdAt") if b.get("createdAt") is not None else b.get("startedAtMs")
         if btype == 1:
             text = _bubble_text(b)
             stripped = text.lstrip()
@@ -201,8 +248,8 @@ def parse_cursor_composer(path: str, composer_id: str, *, keep_text: bool = True
     s.metadata.update({"composer_id": composer_id, "agentic": bool(doc.get("isAgentic")),
                        "mode": doc.get("unifiedMode") if isinstance(doc.get("unifiedMode"), str) else None,
                        "bubble_types": types, "bubbles_found": len(bubbles),
-                       "bubbles_listed": len(heads) if isinstance(heads, list) else None})
-    if isinstance(heads, list) and len(bubbles) < len(heads):
+                       "bubbles_listed": len(heads) if heads else None})
+    if heads and len(bubbles) < len(heads):
         s.warnings.append("%d of %d messages were not in the database" % (len(heads) - len(bubbles), len(heads)))
     sid = s.id
     for i, t in enumerate(s.turns):
@@ -278,8 +325,17 @@ def parse_cursor_transcript(path: str, *, keep_text: bool = True,
                        "encoded_project_dir": os.path.basename(path.split("agent-transcripts")[0].rstrip(os.sep)) or None})
     s.warnings.extend(warnings)
     return s
-def iter_sessions(path: Optional[str] = None, **kwargs: Any) -> Iterator[Session]:
+def iter_sessions(path: Optional[str] = None, home: Optional[str] = None, **kwargs: Any) -> Iterator[Session]:
+    seen = set()
     for ref in composer_refs(path):
+        seen.add(str(ref["id"]).lower())
         yield parse_cursor_composer(ref["path"], ref["id"], **kwargs)
+    for sid, tpath in transcript_files(home):
+        if sid.lower() in seen:
+            continue
+        seen.add(sid.lower())
+        s = parse_cursor_transcript(tpath, **kwargs)
+        if s.turns:
+            yield s
 __all__ = ["parse_cursor_composer", "parse_cursor_transcript", "composer_refs", "transcript_files", "db_path",
            "cursor_home", "iter_sessions", "SOURCE", "NEVER_READ"]

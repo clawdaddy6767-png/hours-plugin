@@ -9,7 +9,8 @@ from ._common import (DEFAULT_TOOL_RESULT_CHARS, as_uuid, bump, encode_project_d
 SOURCE = "continue_dev"
 NEVER_READ = ("config.yaml", "config.json", ".env", "index", "dev_data")
 def continue_home() -> str:
-    return os.path.expanduser(os.environ.get("CONTINUE_GLOBAL_DIR") or "~/.continue")
+    env = os.environ.get("CONTINUE_GLOBAL_DIR")
+    return os.path.abspath(os.path.expanduser(env)) if env else os.path.expanduser("~/.continue")
 def session_files(home: Optional[str] = None) -> List[Tuple[str, str]]:
     root = os.path.join(home or continue_home(), "sessions")
     out: List[Tuple[str, str]] = []
@@ -66,14 +67,18 @@ def parse_continue_session(path: str, *, keep_text: bool = True,
         doc = {}
         warnings.append("session file unreadable or not an object")
     file_id = os.path.basename(path)[:-5]
-    sid = as_uuid(doc.get("sessionId") or file_id, "continue_dev", file_id)
+    legacy = "sessionId" not in doc and ("session_id" in doc or "workspace_directory" in doc)
+    sid = as_uuid(doc.get("sessionId") or doc.get("session_id") or file_id, "continue_dev", file_id)
     s = Session(id=sid, source=SOURCE)
     s.title = doc.get("title") if isinstance(doc.get("title"), str) else None
-    cwd = doc.get("workspaceDirectory")
+    cwd = doc.get("workspaceDirectory") or doc.get("workspace_directory")
     if isinstance(cwd, str) and cwd:
         s.cwd = cwd[len("file://"):] if cwd.startswith("file://") else cwd
     model = doc.get("chatModelTitle") if isinstance(doc.get("chatModelTitle"), str) else None
     history = doc.get("history") if isinstance(doc.get("history"), list) else []
+    if legacy:
+        history = [{"message": h, "contextItems": []} if isinstance(h, dict) and "message" not in h and "role" in h
+                   else h for h in history]
     types: Dict[str, int] = {}
     calls: Dict[str, Turn] = {}
     n = 0
@@ -95,11 +100,15 @@ def parse_continue_session(path: str, *, keep_text: bool = True,
         if cid:
             calls[cid] = c
         return c
+    stamps: List[_dt.datetime] = []
     for h in history:
         if not isinstance(h, dict) or not isinstance(h.get("message"), dict):
             continue
         m = h["message"]
         role = str(m.get("role") or "")
+        first_turn = len(s.turns)
+        rs = h.get("reasoning") if isinstance(h.get("reasoning"), dict) else {}
+        r_at = parse_ts(rs.get("startAt")) if isinstance(rs.get("startAt"), (int, float)) else None
         bump(types, role or "norole")
         if role == "user":
             text = _text(m.get("content"))
@@ -166,14 +175,26 @@ def parse_continue_session(path: str, *, keep_text: bool = True,
             if c and c.tool:
                 r.tool.category = c.tool.category
             set_text(r, _text(m.get("content")), keep_text=keep_text, limit=tool_result_chars)
+        if r_at is not None:
+            for t in s.turns[first_turn:]:
+                t.timestamp = r_at
+            stamps.append(r_at)
     for i, t in enumerate(s.turns):
         t.id = "%s#%d" % (sid, i + 1)
+    if doc.get("usage") and not any(t.tokens for t in s.turns):
+        tk = _usage(doc["usage"])
+        first = next((t for t in s.turns if t.role == "assistant"), None)
+        if tk is not None and first is not None:
+            first.tokens = tk
     home = os.path.dirname(os.path.dirname(path))
     s.started_at = _created(file_id, home) or _created(str(doc.get("sessionId") or ""), home)
     try:
         s.ended_at = _dt.datetime.fromtimestamp(os.path.getmtime(path), tz=_dt.timezone.utc)
     except OSError:
         s.ended_at = None
+    if stamps:
+        s.started_at = min([s.started_at] + stamps) if s.started_at else min(stamps)
+        s.ended_at = max([s.ended_at] + stamps) if s.ended_at else max(stamps)
     s.started_at = s.started_at or s.ended_at
     s.project = os.path.basename(s.cwd.rstrip("/\\")) if s.cwd else None
     s.metadata.update({"event_types": types, "model": model, "mode": doc.get("mode"), "file_id": file_id,

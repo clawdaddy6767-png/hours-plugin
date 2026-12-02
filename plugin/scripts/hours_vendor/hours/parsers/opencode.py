@@ -44,18 +44,22 @@ def _refs_one(path: str) -> List[Dict[str, Any]]:
             conn = _sqlite.snapshot(path)
         except _sqlite.SnapshotError:
             return out
-        cols = _sqlite.columns(conn, "session")
-        if not cols:
-            return out
-        pcol = "parent_id" if "parent_id" in cols else "null"
-        counts = dict(_sqlite.rows(conn, "select session_id, count(*) from message group by session_id")) \
-            if _sqlite.columns(conn, "message") else {}
-        for sid, par, created, updated in _sqlite.rows(
-                conn, "select id, %s, time_created, time_updated from session order by time_created" % pcol):
-            if par:
+        seen = set()
+        for table, mtable, where in (("session_v2", "session_message", " where type in ('user','assistant')"),
+                                     ("session", "message", "")):
+            cols = _sqlite.columns(conn, table)
+            if not cols:
                 continue
-            out.append({"id": str(sid), "path": path, "created": _ms(created), "updated": _ms(updated) or _ms(created),
-                        "messages": int(counts.get(sid) or 0)})
+            pcol = "parent_id" if "parent_id" in cols else "null"
+            counts = dict(_sqlite.rows(conn, "select session_id, count(*) from %s%s group by session_id"
+                                       % (mtable, where))) if _sqlite.columns(conn, mtable) else {}
+            for sid, par, created, updated in _sqlite.rows(
+                    conn, "select id, %s, time_created, time_updated from %s order by time_created" % (pcol, table)):
+                if par or sid in seen:
+                    continue
+                seen.add(sid)
+                out.append({"id": str(sid), "path": path, "created": _ms(created),
+                            "updated": _ms(updated) or _ms(created), "messages": int(counts.get(sid) or 0)})
         return out
     root = os.path.join(data_dir(), "storage", "session")
     try:
@@ -219,6 +223,9 @@ def _finish(b: _Build, sid: str, title: Any, directory: Any, created: Any, updat
                        "models": b.models})
     return s
 def _parse_db(conn: Any, sid: str, keep_text: bool, limit: Optional[int], label: str) -> Session:
+    if _sqlite.columns(conn, "session_v2") and next(iter(_sqlite.rows(
+            conn, "select 1 from session_v2 where id = ?", (sid,))), None):
+        return _parse_v2(conn, sid, keep_text, limit, label)
     row = next(iter(_sqlite.rows(conn, "select title, directory, time_created, time_updated from session where id = ?",
                                  (sid,))), (None, None, None, None))
     b = _Build(keep_text, limit)
@@ -240,6 +247,97 @@ def _parse_db(conn: Any, sid: str, keep_text: bool, limit: Optional[int], label:
                                             (sid,))] if "parent_id" in _sqlite.columns(conn, "session") else []
     for kid in kids[:200]:
         sub = _parse_db(conn, kid, keep_text, limit, label)
+        sub.parent_session_id, sub.agent_id = s.id, kid
+        for t in sub.turns:
+            t.is_sidechain, t.agent_id = True, kid
+        s.subagents.append(sub)
+    return s
+def _text_of_content(content: Any) -> Optional[str]:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        bits = [str(c.get("text") or "") for c in content if isinstance(c, dict) and c.get("type") == "text"]
+        return "\n".join(bits) if bits else ""
+    return None
+def _v2_part(p: Dict[str, Any], created: Any) -> Optional[Dict[str, Any]]:
+    pt = p.get("type")
+    if pt == "text":
+        return {"type": "text", "text": p.get("text")}
+    if pt == "reasoning":
+        tm = p.get("time") if isinstance(p.get("time"), dict) else {}
+        return {"type": "reasoning", "text": p.get("text"), "time": {"start": tm.get("created") or created}}
+    if pt == "tool":
+        st = p.get("state") if isinstance(p.get("state"), dict) else {}
+        tm = p.get("time") if isinstance(p.get("time"), dict) else {}
+        out = _text_of_content(st.get("content"))
+        err = st.get("error")
+        if err is not None and not isinstance(err, str):
+            err = json.dumps(err)
+        status = st.get("status")
+        return {"type": "tool", "tool": p.get("name"), "callID": p.get("id"),
+                "state": {"status": "pending" if status == "streaming" else status,
+                          "input": st.get("input") if isinstance(st.get("input"), dict) else None,
+                          "output": out, "error": err,
+                          "time": {"start": tm.get("ran") or tm.get("created"), "end": tm.get("completed")}}}
+    return None
+def _parse_v2(conn: Any, sid: str, keep_text: bool, limit: Optional[int], label: str) -> Session:
+    cols = _sqlite.columns(conn, "session_v2")
+    sel = ["title", "directory", "time_created", "time_updated"] + [c for c in ("model",) if c in cols]
+    row = next(iter(_sqlite.rows(conn, "select %s from session_v2 where id = ?" % ", ".join(sel), (sid,))), None) or ()
+    row = tuple(row) + (None,) * (5 - len(row))
+    b = _Build(keep_text, limit)
+    sm = _sqlite.loads(row[4]) if row[4] else None
+    default_model = sm.get("id") if isinstance(sm, dict) and isinstance(sm.get("id"), str) else None
+    parts_by_msg: Dict[str, List[Dict[str, Any]]] = {}
+    if _sqlite.columns(conn, "session_part"):
+        for mid, data in _sqlite.rows(conn, "select message_id, data from session_part where session_id = ? "
+                                            "order by message_id, ordinal", (sid,)):
+            d = _sqlite.loads(data)
+            if isinstance(d, dict):
+                parts_by_msg.setdefault(str(mid), []).append(d)
+    for mid, mtype, created, data in _sqlite.rows(
+            conn, "select id, type, time_created, data from session_message where session_id = ? order by seq", (sid,)):
+        d = _sqlite.loads(data)
+        if not isinstance(d, dict):
+            continue
+        tm = d.get("time") if isinstance(d.get("time"), dict) else {}
+        ts = tm.get("created") if tm.get("created") is not None else created
+        mid = str(mid)
+        if mtype == "user":
+            md = d.get("metadata") if isinstance(d.get("metadata"), dict) else {}
+            mdl = md.get("model") if isinstance(md.get("model"), dict) else {}
+            b.message(mid, ts, {"role": "user", "time": {"created": ts}, "model": {"modelID": mdl.get("modelID")}},
+                      [{"type": "text", "text": d.get("text") or ""}])
+        elif mtype == "assistant":
+            raw = parts_by_msg.get(mid) or [p for p in (d.get("content") or []) if isinstance(p, dict)]
+            parts = [q for q in (_v2_part(p, ts) for p in raw) if q]
+            m = d.get("model") if isinstance(d.get("model"), dict) else {}
+            nd = {"role": "assistant", "time": {"created": ts, "completed": tm.get("completed")},
+                  "modelID": m.get("id") if isinstance(m.get("id"), str) else default_model}
+            if isinstance(d.get("tokens"), dict):
+                nd["tokens"] = d["tokens"]
+            if isinstance(d.get("error"), dict):
+                nd["error"] = {"name": "Error", "data": {"type": str(d["error"].get("type") or "")}}
+            b.message(mid, ts, nd, parts)
+        elif mtype == "synthetic" or mtype == "system" or mtype == "skill":
+            t = b.add("system", "meta", ts, mid)
+            set_text(t, str(d.get("text") or ""), keep_text=False)
+        elif mtype == "shell":
+            t = b.add("system", "meta", ts, mid)
+            t.extra["shell"] = True
+        elif mtype == "compaction":
+            if d.get("status") == "completed":
+                t = b.add("system", "compaction", ts, mid)
+                t.extra.update({"boundary": True, "trigger": "opencode"})
+        elif mtype == "idle":
+            out = d.get("outcome")
+            if out in ("failed", "interrupted"):
+                b.add("system", "interrupt" if out == "interrupted" else "error", ts, mid)
+    s = _finish(b, sid, row[0], row[1], row[2], row[3], label)
+    kids = [str(k) for (k,) in _sqlite.rows(conn, "select id from session_v2 where parent_id = ? order by time_created",
+                                            (sid,))] if "parent_id" in cols else []
+    for kid in kids[:200]:
+        sub = _parse_v2(conn, kid, keep_text, limit, label)
         sub.parent_session_id, sub.agent_id = s.id, kid
         for t in sub.turns:
             t.is_sidechain, t.agent_id = True, kid

@@ -1,4 +1,5 @@
 from __future__ import annotations
+import json
 import os
 import re
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
@@ -13,9 +14,20 @@ def sessions_dir(home: Optional[str] = None) -> str:
     if explicit:
         return os.path.expanduser(explicit)
     agent = os.environ.get("PI_CODING_AGENT_DIR")
-    if agent:
-        return os.path.join(os.path.expanduser(agent), "sessions")
-    return os.path.join(home or os.path.expanduser("~"), ".pi", "agent", "sessions")
+    agent_dir = os.path.expanduser(agent) if agent else os.path.join(home or os.path.expanduser("~"), ".pi", "agent")
+    custom = _settings_session_dir(agent_dir)
+    return custom or os.path.join(agent_dir, "sessions")
+def _settings_session_dir(agent_dir: str) -> Optional[str]:
+    try:
+        with open(os.path.join(agent_dir, "settings.json"), "rb") as fh:
+            v = json.loads(fh.read(1 << 20).decode("utf-8", "replace")).get("sessionDir")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if isinstance(v, str) and v:
+        v = os.path.expanduser(v)
+        if os.path.isabs(v):
+            return v
+    return None
 def session_files(root: Optional[str] = None) -> List[Tuple[str, str]]:
     root = root or sessions_dir()
     out: List[Tuple[str, str]] = []

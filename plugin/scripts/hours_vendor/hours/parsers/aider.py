@@ -11,14 +11,17 @@ HEADER = b"# aider chat started at "
 NEVER_READ = (".aider.input.history", ".aider.llm.history")
 SKIP_DIRS = frozenset({"node_modules", ".git", "Library", ".venv", "venv", "__pycache__", ".cache", "site-packages",
                        "target", "build", "dist", ".npm", ".cargo", ".rustup", ".Trash", "AppData", ".local", ".config"})
-START_FOLDERS = ("Desktop", "Documents", "Developer", "dev", "code", "Code", "src", "projects", "Projects", "repos",
+CONF_NAME = ".aider.conf.yml"
+_CONF_RE = re.compile(r"""^chat-history-file:\s*['"]?([^'"#\r\n]+?)['"]?\s*(?:#.*)?$""")
+_COST_ONLY_RE = re.compile(r"^Cost: \$[\d.]+ message, \$[\d.]+ session\.\s*$")
+START_FOLDERS = ("OneDrive", "Desktop", "Documents", "Developer", "dev", "code", "Code", "src", "projects", "Projects", "repos",
                  "work", "workspace", "workspaces", "github", "GitHub", "git", "source")
 MAX_DEPTH = 4
 MAX_DIRS = 20000
 _TOKENS_RE = re.compile(
     r"Tokens:\s*([\d.,]+[kKmM]?) sent(?:,\s*([\d.,]+[kKmM]?) cache write)?(?:,\s*([\d.,]+[kKmM]?) cache hit)?"
     r",\s*([\d.,]+[kKmM]?) received\.?(?:\s*Cost:\s*\$([\d.]+) message,\s*\$([\d.]+) session)?")
-_MODEL_RE = re.compile(r"Main model:\s*(\S+)")
+_MODEL_RE = re.compile(r"^(?:Main model|Model):\s*(\S+)", re.M)
 _VERSION_RE = re.compile(r"Aider v(\d[\w.\-+]*)")
 _APPLIED_RE = re.compile(r"^Applied edit to (.+)$")
 _COMMIT_RE = re.compile(r"^Commit ([0-9a-f]{6,40})\b")
@@ -50,6 +53,10 @@ def _walk(root: str, depth: int, budget: List[int]) -> Iterator[str]:
         try:
             if e.is_file(follow_symlinks=False) and e.name == HISTORY_NAME:
                 yield e.path
+            elif e.is_file(follow_symlinks=False) and e.name == CONF_NAME:
+                c = conf_history_file(e.path)
+                if c:
+                    yield c
         except OSError:
             continue
     for e in entries:
@@ -60,6 +67,19 @@ def _walk(root: str, depth: int, budget: List[int]) -> Iterator[str]:
                 yield from _walk(e.path, depth + 1, budget)
         except OSError:
             continue
+def conf_history_file(conf_path: str) -> Optional[str]:
+    try:
+        with open(conf_path, "r", encoding="utf-8", errors="replace") as fh:
+            for i, line in enumerate(fh):
+                if i > 2000:
+                    break
+                m = _CONF_RE.match(line.strip())
+                if m:
+                    p = os.path.expanduser(m.group(1).strip())
+                    return p if os.path.isabs(p) else os.path.join(os.path.dirname(conf_path), p)
+    except OSError:
+        return None
+    return None
 def history_files(home: Optional[str] = None) -> List[str]:
     home = home or os.path.expanduser("~")
     found: List[str] = []
@@ -76,6 +96,9 @@ def history_files(home: Optional[str] = None) -> List[str]:
     if env:
         add(os.path.expanduser(env))
     add(os.path.join(home, HISTORY_NAME))
+    hc = conf_history_file(os.path.join(home, CONF_NAME))
+    if hc:
+        add(hc)
     budget = [MAX_DIRS]
     for name in START_FOLDERS:
         top = os.path.join(home, name)
@@ -150,6 +173,7 @@ def parse_aider_run(path: str, start: Optional[str] = None, begin: int = 0, end:
         stripped = body.lstrip()
         kind = "command" if stripped.startswith("/") else ("shell" if stripped.startswith("!") else "prompt")
         t = add("user", kind)
+        last_response[0] = None
         if kind == "command":
             set_command(t, stripped, keep_text=keep_text)
         else:
@@ -223,7 +247,7 @@ def parse_aider_run(path: str, start: Optional[str] = None, begin: int = 0, end:
             if user and user[-1].endswith("  "):
                 user[-1] = user[-1][:-2]
             continue
-        if line.startswith(">"):
+        if line.startswith("> ") or line.rstrip() == ">":
             if mode != "tool":
                 flush_assistant()
                 flush_user()
@@ -236,6 +260,9 @@ def parse_aider_run(path: str, start: Optional[str] = None, begin: int = 0, end:
                 mode = ""
                 continue
         if mode == "tool":
+            if _COST_ONLY_RE.match(line) and any("Tokens:" in x for x in tool):
+                tool.append(line)
+                continue
             flush_tool()
             mode = ""
         if line.strip() or assistant:

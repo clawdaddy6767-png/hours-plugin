@@ -16,7 +16,8 @@ def zed_data_dir(home: Optional[str] = None) -> str:
         return os.path.join(home, "Library", "Application Support", "Zed")
     if sys.platform.startswith("win"):
         return os.path.join(os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local"), "Zed")
-    return os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share"), "zed")
+    base = os.environ.get("FLATPAK_XDG_DATA_HOME") or os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+    return os.path.join(base, "zed")
 def db_path(home: Optional[str] = None) -> Optional[str]:
     p = os.path.join(zed_data_dir(home), "threads", "threads.db")
     return p if os.path.isfile(p) else None
@@ -62,6 +63,16 @@ def _text_of(content: Any) -> str:
     if isinstance(content, list):
         return "\n".join(x for x in (_text_of(c) for c in content) if x)
     return ""
+def _tool_args(tu: Dict[str, Any]) -> Any:
+    inp = tu.get("input")
+    if isinstance(inp, dict) and set(inp) == {"type", "value"} and inp.get("type") in ("json", "text"):
+        inp = inp["value"]
+    if inp is None and isinstance(tu.get("raw_input"), str) and tu["raw_input"].strip():
+        try:
+            inp = json.loads(tu["raw_input"])
+        except ValueError:
+            inp = None
+    return inp
 def _usage(u: Any) -> Optional[Tokens]:
     if not isinstance(u, dict):
         return None
@@ -97,11 +108,14 @@ def parse_zed_thread(thread_id: str, path: Optional[str] = None, *, keep_text: b
         except Exception as exc:
             warnings.append("thread data unreadable: %s" % type(exc).__name__)
         s.title = row.get("summary") if isinstance(row.get("summary"), str) else None
+        if not s.title:
+            alt = doc.get("title") or doc.get("summary")
+            s.title = alt if isinstance(alt, str) else None
         s.started_at = parse_ts(row.get("created_at")) or parse_ts(row.get("updated_at"))
         s.ended_at = parse_ts(row.get("updated_at"))
         fp = row.get("folder_paths")
         if isinstance(fp, str) and fp.strip():
-            s.cwd = fp.replace("\r", "").split("\n")[0].split(",")[0].strip() or None
+            s.cwd = fp.replace("\r", "").split("\n")[0].strip() or None
     mdl = doc.get("model") if isinstance(doc.get("model"), dict) else {}
     model = mdl.get("model") if isinstance(mdl.get("model"), str) else None
     per_request = doc.get("request_token_usage") if isinstance(doc.get("request_token_usage"), dict) else {}
@@ -119,7 +133,65 @@ def parse_zed_thread(thread_id: str, path: Optional[str] = None, *, keep_text: b
                 t.tokens, pending = pending, None
         s.turns.append(t)
         return t
-    for m in doc.get("messages") or []:
+    all_msgs = doc.get("messages") if isinstance(doc.get("messages"), list) else []
+    legacy = any(isinstance(m, dict) and "role" in m for m in all_msgs)
+    if legacy:
+        s.metadata["layout"] = "agent-1"
+        per_index = doc.get("request_token_usage") if isinstance(doc.get("request_token_usage"), list) else []
+        for ix, m in enumerate(all_msgs):
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role") or "")
+            bump(types, role or "?")
+            segs = [x for x in (m.get("segments") or []) if isinstance(x, dict)]
+            if role == "User":
+                text = "\n".join(str(x.get("text") or "") for x in segs if x.get("type") in (None, "text"))
+                if not text.strip() and isinstance(m.get("context"), str):
+                    text = m["context"]
+                if text.strip() and not m.get("is_hidden"):
+                    t = add("user", "command" if text.lstrip().startswith("/") else "prompt")
+                    set_text(t, text, keep_text=keep_text)
+            elif role == "Assistant":
+                first: Optional[Turn] = None
+                for x in segs:
+                    if x.get("type") == "text":
+                        if str(x.get("text") or "").strip():
+                            r0 = add("assistant", "response")
+                            set_text(r0, str(x["text"]), keep_text=keep_text)
+                            first = first or r0
+                    elif x.get("type") in ("thinking", "redacted_thinking"):
+                        th = add("assistant", "thinking")
+                        th.char_count = len(str(x.get("text") or ""))
+                        first = first or th
+                for tu in m.get("tool_uses") or []:
+                    if isinstance(tu, dict):
+                        cid = str(tu.get("id") or "") or None
+                        call = add("assistant", "tool_call")
+                        call.tool = make_tool(tu.get("name"), call_id=cid, args=tu.get("input"))
+                        call.char_count = json_size(tu.get("input"))
+                        if cid:
+                            calls[cid] = call
+                        first = first or call
+                if ix < len(per_index):
+                    tk = _usage(per_index[ix])
+                    if tk is not None:
+                        first = first or add("assistant", "response")
+                        first.tokens = tk
+            else:
+                bump(types, "skipped")
+                continue
+            for tr in m.get("tool_results") or []:
+                if not isinstance(tr, dict):
+                    continue
+                cid = str(tr.get("tool_use_id") or "")
+                call = calls.get(cid)
+                r = add("tool_result", "tool_result")
+                r.tool = make_tool(call.tool.name if call and call.tool else "unknown", call_id=cid or None)
+                if call and call.tool:
+                    r.tool.category = call.tool.category
+                r.tool.is_error = bool(tr.get("is_error"))
+                set_text(r, _text_of(tr.get("content")), keep_text=keep_text, limit=tool_result_chars)
+    for m in ([] if legacy else all_msgs):
         if m == "Resume":
             bump(types, "Resume")
             continue
@@ -156,7 +228,7 @@ def parse_zed_thread(thread_id: str, path: Optional[str] = None, *, keep_text: b
                 elif isinstance(c.get("ToolUse"), dict):
                     tu = c["ToolUse"]
                     cid = str(tu.get("id") or "") or None
-                    args = tu.get("input") if tu.get("input") is not None else tu.get("raw_input")
+                    args = _tool_args(tu)
                     call = add("assistant", "tool_call")
                     call.tool = make_tool(tu.get("name"), call_id=cid, args=args)
                     call.char_count = json_size(args)

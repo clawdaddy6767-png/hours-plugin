@@ -78,7 +78,8 @@ def discover() -> List[Found]:
         ("roo_code", lambda: [f for f in (_file_found("roo_code", i, p) for i, p in roo_code.task_files()) if f]),
         ("continue_dev", lambda: [f for f in (_file_found("continue_dev", i, p)
                                               for i, p in continue_dev.session_files()) if f]),
-        ("goose", lambda: _db_found("goose", goose.session_rows(), goose.db_path() or "")),
+        ("goose", lambda: _db_found("goose", goose.session_rows(), goose.db_path() or "")
+         + [f for f in (_file_found("goose", i, p) for i, p in goose.legacy_files()) if f]),
         ("qwen_code", lambda: [f for f in (_file_found("qwen_code", i, p) for i, p in qwen_code.session_files()) if f]),
         ("zed", lambda: _db_found("zed", zed.thread_rows(), zed.db_path() or "")),
         ("claude_cowork", lambda: [f for f in (_file_found("claude_cowork", i, p)

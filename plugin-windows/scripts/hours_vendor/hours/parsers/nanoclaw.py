@@ -60,6 +60,8 @@ def session_refs(root_list: Optional[List[str]] = None) -> List[Dict[str, Any]]:
             try:
                 n = _sqlite.snapshot(os.path.join(d, "inbound.db")).execute(
                     "select count(*) from messages_in where kind in ('chat', 'chat-sdk') and source_session_id is null"
+                    + (' and "trigger" != 0' if 'trigger' in _sqlite.columns(
+                        _sqlite.snapshot(os.path.join(d, "inbound.db")), "messages_in") else "")
                 ).fetchone()[0]
             except Exception:
                 n = 0
@@ -67,12 +69,22 @@ def session_refs(root_list: Optional[List[str]] = None) -> List[Dict[str, Any]]:
                 out.append({"id": str(sid), "path": d, "created": c, "updated": _sqlite.to_epoch(last) or c,
                             "messages": int(n)})
     return out
-def _body(content: Any) -> str:
+BODY_KEYS = ("text", "markdown", "fallbackText", "question", "content", "body", "message")
+def _from_me(doc: Any) -> bool:
+    if not isinstance(doc, dict):
+        return False
+    a = doc.get("author")
+    return bool(doc.get("isFromMe") or (isinstance(a, dict) and (a.get("isMe") or a.get("isBot"))))
+def _body(content: Any, outgoing: bool = False) -> str:
     doc = _sqlite.loads(content)
     if isinstance(doc, str):
         return doc
     if isinstance(doc, dict):
-        for k in ("text", "content", "body", "message"):
+        if doc.get("operation") or doc.get("action"):
+            return ""
+        if not outgoing and _from_me(doc):
+            return ""
+        for k in BODY_KEYS:
             if isinstance(doc.get(k), str):
                 return doc[k]
         return ""
@@ -84,17 +96,21 @@ def parse_nanoclaw_session(folder: str, *, keep_text: bool = True,
     items = []
     types: Dict[str, int] = {}
     inc = _sqlite.snapshot(os.path.join(folder, "inbound.db"))
-    for kind, ts, content, src in _sqlite.rows(
-            inc, "select kind, timestamp, content, source_session_id from messages_in order by seq"):
+    trig = "trigger" in _sqlite.columns(inc, "messages_in")
+    for kind, ts, content, src, wakes in _sqlite.rows(
+            inc, 'select kind, timestamp, content, source_session_id, %s from messages_in order by seq' %
+            ('"trigger"' if trig else "1")):
         bump(types, "in:" + str(kind))
-        if kind in HUMAN_KINDS and not src:
-            items.append(("user", ts, _body(content)))
+        if kind in HUMAN_KINDS and not src and wakes != 0:
+            body = _body(content)
+            if body.strip():
+                items.append(("user", ts, body))
     out = _sqlite.snapshot(os.path.join(folder, "outbound.db"))
     ocols = _sqlite.columns(out, "messages_out")
     tcol = "timestamp" if "timestamp" in ocols else "created_at"
     for kind, ts, content in _sqlite.rows(out, "select kind, %s, content from messages_out order by seq" % tcol):
         bump(types, "out:" + str(kind))
-        text = _body(content)
+        text = _body(content, outgoing=True) if kind in HUMAN_KINDS else ""
         if text.strip():
             items.append(("assistant", ts, text))
     items.sort(key=lambda x: (_sqlite.to_epoch(x[1]) or 0.0))

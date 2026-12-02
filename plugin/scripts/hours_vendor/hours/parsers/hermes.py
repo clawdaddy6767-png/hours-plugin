@@ -64,6 +64,11 @@ def _parse_one(conn: Any, sid: str, keep_text: bool, limit: Optional[int], label
     cfg = _sqlite.loads(info.get("model_config")) if info.get("model_config") else None
     branched = (isinstance(cfg, dict) and bool(cfg.get("_branched_from"))) or info.get("end_reason") == "branched"
     model = info.get("model") if isinstance(info.get("model"), str) and info.get("model") else None
+    if not model and isinstance(cfg, dict):
+        for k in ("model", "model_name", "modelName", "default_model"):
+            if isinstance(cfg.get(k), str) and cfg[k].strip():
+                model = cfg[k].strip()
+                break
     reasoning_cols = [c for c in ("reasoning", "reasoning_content", "reasoning_details") if c in mcols]
     rexpr = " or ".join("nullif(%s, '') is not null" % c for c in reasoning_cols) or "0"
     active = " and coalesce(active, 1) != 0" if "active" in mcols else ""
