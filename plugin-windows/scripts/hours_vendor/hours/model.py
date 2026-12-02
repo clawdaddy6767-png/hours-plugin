@@ -450,6 +450,7 @@ EST_MEMORY_CAP_TOKENS = 3_000
 EST_IMAGE_TOKENS = 1_000
 EST_FILE_TOKENS = 2_000
 EST_FILE_CAP_TOKENS = 32_000
+EST_TOOL_RESULT_CAP_TOKENS = 32_000
 def memory_tokens(earlier_chats: int) -> int:
     return min(EST_MEMORY_CAP_TOKENS, max(0, int(earlier_chats)) * EST_MEMORY_TOKENS_PER_EARLIER_CHAT)
 def attachment_tokens(a: "Attachment") -> int:
@@ -465,6 +466,7 @@ def estimate_tokens(turns: Iterable[Tuple], *, earlier_chats: int = 0) -> Dict[s
     per_reply = EST_BASE_SYSTEM_TOKENS + memory_tokens(earlier_chats)
     seen = 0.0
     inp = out = 0.0
+    same_call = False
     for t in turns:
         role, chars = t[0], max(0, int(t[1] or 0))
         extra = max(0, int(t[2] or 0)) if len(t) > 2 else 0
@@ -476,6 +478,16 @@ def estimate_tokens(turns: Iterable[Tuple], *, earlier_chats: int = 0) -> Dict[s
         if role == "assistant":
             inp += min(seen, cap) + per_reply
             out += tok
+            same_call = True
+        elif role == "tool_call":
+            if not same_call:
+                inp += min(seen, cap) + per_reply
+            out += tok
+            same_call = True
+        else:
+            same_call = False
+            if role == "tool_result":
+                tok = min(tok, EST_TOOL_RESULT_CAP_TOKENS)
         seen += tok
     return {"input": int(inp), "output": int(out)}
 def session_estimate(session: "Session", earlier_chats: int = 0) -> Optional[Dict[str, int]]:
@@ -492,6 +504,10 @@ def session_estimate(session: "Session", earlier_chats: int = 0) -> Optional[Dic
             seq.append(("assistant", t.char_count))
         elif t.kind == "thinking":
             seq.append(("thinking", t.char_count))
+        elif t.kind == "tool_call" and not t.is_sidechain:
+            seq.append(("tool_call", t.char_count))
+        elif t.kind == "tool_result" and not t.is_sidechain:
+            seq.append(("tool_result", t.char_count))
     est = estimate_tokens(seq, earlier_chats=earlier_chats)
     return est if est["input"] or est["output"] else None
 _BACKGROUND_NAMES = {"monitor", "schedulewakeup", "croncreate", "taskcreate", "remotetrigger"}
