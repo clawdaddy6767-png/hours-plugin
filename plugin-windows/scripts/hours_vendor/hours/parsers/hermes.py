@@ -3,6 +3,7 @@ import json
 import os
 from typing import Any, Dict, Iterator, List, Optional
 from ..model import Session, Tokens, Turn, parse_ts
+from . import launched_from as _launched
 from . import _sqlite
 from ._common import DEFAULT_TOOL_RESULT_CHARS, as_uuid, bump, encode_project_dir, json_size, make_tool, parse_args, set_command, set_text
 SOURCE = "hermes"
@@ -139,6 +140,7 @@ def _parse_one(conn: Any, sid: str, keep_text: bool, limit: Optional[int], label
     s.metadata.update({"hermes_session_id": sid, "event_types": types, "origin": info.get("source"),
                        "end_reason": info.get("end_reason"), "branched": branched, "scheduled": scheduled,
                        "encoded_project_dir": encode_project_dir(s.cwd)})
+    s.metadata["launched_from"] = _launched.of("hermes", s.metadata)
     return s
 def _i(v: Any) -> int:
     return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else 0

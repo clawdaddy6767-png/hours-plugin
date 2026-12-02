@@ -4,6 +4,7 @@ import os
 import sys
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from ..model import Attachment, Session, Tokens, Turn, parse_ts
+from . import launched_from as _launched
 from ._common import DEFAULT_TOOL_RESULT_CHARS, bump, make_tool, set_text, stable_uuid, encode_project_dir
 SOURCE = "cline"
 EXTENSION_IDS = {"cline": "saoudrizwan.claude-dev", "roo_code": "rooveterinaryinc.roo-cline"}
@@ -397,6 +398,7 @@ def _parse_sdk_session(path: str, *, source: str, keep_text: bool, tool_result_c
                        "client": manifest.get("source") or origin.get("source"),
                        "provider": manifest.get("provider"), "client_version": origin.get("version"),
                        "encoded_project_dir": encode_project_dir(s.cwd)})
+    s.metadata["launched_from"] = _launched.of(s.source, s.metadata)
     s.warnings.extend(warnings)
     return s
 def iter_sessions(home: Optional[str] = None, source: str = SOURCE, **kwargs: Any) -> Iterator[Session]:

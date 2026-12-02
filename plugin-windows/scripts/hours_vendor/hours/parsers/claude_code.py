@@ -5,6 +5,7 @@ import re
 from collections import Counter
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple, Sequence, Union
 from ..model import Attachment, Session, Tokens, ToolInfo, Turn, categorize_tool, edit_lines_added, parse_ts
+from . import launched_from as _launched
 DEFAULT_ROOT = os.path.expanduser("~/.claude/projects")
 DEFAULT_TOOL_RESULT_CHARS = 4000
 _CMD_NAME_RE = re.compile(r"<command-name>(.*?)</command-name>", re.S)
@@ -607,6 +608,7 @@ def parse_session_file(path: str, *, include_subagents: bool = True,
     session, fp = _parse_file(path, sidechain=False, seen=seen, tool_result_chars=tool_result_chars,
                               keep_text=keep_text)
     session.metadata["path_kind"] = "main"
+    session.metadata["launched_from"] = _launched.of("claude_code", session.metadata)
     session.metadata["encoded_project_dir"] = os.path.basename(os.path.dirname(path))
     if include_subagents:
         _attach_subagents(session, fp, path[:-6] if path.endswith(".jsonl") else path, seen,

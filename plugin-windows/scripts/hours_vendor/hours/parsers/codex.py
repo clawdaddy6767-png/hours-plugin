@@ -4,6 +4,7 @@ import re
 from datetime import datetime
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from ..model import Attachment, Session, Tokens, Turn, parse_ts, patch_lines_added
+from . import launched_from as _launched
 from ._common import (DEFAULT_TOOL_RESULT_CHARS, background_requested, as_uuid, bump, encode_project_dir, iter_jsonl, json_size, make_tool,
                       open_binary, parse_args, set_command, set_text, ZstdUnavailable)
 SOURCE = "codex"
@@ -416,6 +417,7 @@ class _Parser:
         meta_id = s.metadata.get("meta_id")
         s.id = as_uuid(meta_id or fid, "codex", self.path)
         s.metadata["filename_id"] = fid
+        s.metadata["launched_from"] = _launched.of("codex", s.metadata)
         s.metadata["filename_matches_meta"] = (fid == meta_id) if (fid and meta_id) else None
         s.metadata["compressed"] = self.path.endswith(".zst")
         prompts = [t for t in s.turns if t.role == "user" and t.kind in ("prompt", "command", "shell")]

@@ -998,6 +998,7 @@ def build_bundle(c: Candidate, state: State, trigger: str,
         "started_at": _iso(session.started_at),
         "ended_at": _iso(session.ended_at),
         "entrypoint": meta.get("entrypoint") if c.tool == "claude_code" else meta.get("entry_source"),
+        "launched_from": meta.get("launched_from"),
         "subagent_sessions": sum(1 for _ in session.iter_sessions()) - 1,
         "dedupe": {"dropped_turns": dropped, "owner_sessions": sorted(owner_sids)},
     }
