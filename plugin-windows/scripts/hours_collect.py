@@ -312,6 +312,25 @@ def normalize_site(url: str) -> Optional[str]:
     if p.path not in ("", "/") or p.query or p.fragment or url.endswith("?") or url.endswith("#"):
         return None
     return o
+SAME_SITE_HOSTS = {
+    "1e41d2b648109901998a1a921b4640b8ab6a6321774dfb930b3056c24dd459ae": "hours",
+    "e804d71adb5f0b1f70a5ff27386bde2ca120b8fcc15241d004feb5ead5e44bb8": "hours",
+}
+def site_key(url: str) -> Optional[str]:
+    o = origin_of(url or "")
+    if not o:
+        return None
+    scheme, _, netloc = o.partition("://")
+    host, colon, port = netloc.partition(":")
+    if host.startswith("www."):
+        host = host[4:]
+    group = None if colon else SAME_SITE_HOSTS.get(hashlib.sha256(host.encode("utf-8")).hexdigest())
+    if group and scheme == "https":
+        return "same-site:" + group
+    return "%s://%s%s%s" % (scheme, host, colon, port)
+def same_site(a: Optional[str], b: Optional[str]) -> bool:
+    ka, kb = site_key(a or ""), site_key(b or "")
+    return ka is not None and ka == kb
 def _endpoint_allowed(url: str) -> bool:
     return origin_of(url) is not None
 def device_path(ddir: str) -> str:
@@ -2904,10 +2923,7 @@ def found_lines(found: Dict[str, Any]) -> List[str]:
                      "skipped." % (n, "" if n == 1 else "s", "is" if n == 1 else "are", "it" if n == 1 else "them",
                                    "it is" if n == 1 else "they are"))
     return lines
-def repair_how(site: str, code: str) -> str:
-    if WINDOWS and CODE_RE.match(code or "") and normalize_site(site or ""):
-        return "paste this line: irm %s/w/%s?repair | iex" % (normalize_site(site), code)
-    return "paste the same line again with a space and the word repair added at the end."
+OWNED_ELSEWHERE = "This computer is already connected to another account. Sign in to that account to disconnect it first."
 def cmd_pair(ddir: str, args: argparse.Namespace, started_at: Optional[str] = None, from_line: bool = False) -> int:
     started_at = started_at or _iso(_dt.datetime.now(_dt.timezone.utc))
     code = (args.pair or "").strip()
@@ -2924,13 +2940,9 @@ def cmd_pair(ddir: str, args: argparse.Namespace, started_at: Optional[str] = No
         return 2
     prev = load_device(ddir)
     repair = bool(getattr(args, "repair", False))
-    if prev and not prev.get("revoked_at") and not repair and not from_line:
+    if prev and not prev.get("revoked_at") and not repair and not from_line and not same_site(prev.get("origin"), site):
         who = _clean_label(prev.get("account_label"))
-        _say(["Hours: this computer is already connected to %s at %s." % (who, prev.get("origin")),
-              "If that is the account you want, nothing more is needed.",
-              "To switch this computer to a different account instead, run the same connect line again with "
-              "repair added. The old account's unsent sessions are set aside, not deleted, and nothing from this "
-              "computer goes to the old account again."],
+        _say(["Hours: this computer is already connected to %s at %s. Nothing was changed." % (who, prev.get("origin"))],
              {"paired": False, "error": "already_paired", "account_label": who, "site": prev.get("origin")})
         return 6
     deadline = time.time() + wake_seconds()
@@ -2950,10 +2962,8 @@ def cmd_pair(ddir: str, args: argparse.Namespace, started_at: Optional[str] = No
         return 3
     fields: Dict[str, Any] = {"code": code, "plugin_version": plugin_version(), "os": os_label(),
                               "started_at": started_at}
-    if prev and prev.get("origin") == site and TOKEN_RE.match(str(prev.get("device_token") or "")):
+    if prev and same_site(prev.get("origin"), site) and TOKEN_RE.match(str(prev.get("device_token") or "")):
         fields["previous_token"] = str(prev["device_token"])
-        if repair:
-            fields["switch"] = True
     headers = {"Content-Type": "application/json", "Accept": "application/json",
                "X-Hours-Plugin-Version": plugin_version()}
     try:
@@ -2963,24 +2973,18 @@ def cmd_pair(ddir: str, args: argparse.Namespace, started_at: Optional[str] = No
         except HttpStatus as e:
             if not (e.status == 422 and e.code == "bad_pair_body" and len(fields) > 4):
                 raise
-            if prev and not prev.get("revoked_at") and not repair:
+            if prev and not prev.get("revoked_at"):
                 who = _clean_label(prev.get("account_label"))
-                _say(["Hours: this computer is already connected to %s at %s. Nothing was changed." % (who, site),
-                      "To switch it to the account in your browser, " + repair_how(site, code)],
+                _say(["Hours: this computer is already connected to %s at %s. Nothing was changed." % (who, site)],
                      {"paired": False, "error": "already_paired", "account_label": who, "site": site})
                 return 6
-            for k in ("previous_token", "switch"):
-                fields.pop(k, None)
+            fields.pop("previous_token", None)
             _st, reply = http_call("POST", site + "/api/v1/devices/pair", body=_json_body(fields),
                                    timeout=FIRST_REQUEST_TIMEOUT, headers=headers)
     except HttpStatus as e:
         if e.status == 409 and e.code == "paired_elsewhere":
-            who = e.account_label or "another Hours account"
-            log.info("pairing refused: this computer is connected to another signed-up account")
-            _say(["Hours: this computer is connected to %s, so nothing was changed. Your code was not used." % who,
-                  "To move this computer to the account in your browser, " + repair_how(site, code) if from_line else
-                  "To move this computer to the new account, run the same connect line again with repair added."],
-                 {"paired": False, "error": "paired_elsewhere", "account_label": who, "site": site})
+            log.info("pairing refused: this computer is connected to another signed-up account; nothing changed")
+            _say([OWNED_ELSEWHERE], {"paired": False, "error": "paired_elsewhere", "site": site})
             return 6
         msg = {429: "Too many tries. Wait a few minutes, then get a new code on the Hours start page.",
                403: "The site needs you to accept its notice first. Open %s/start in your browser." % site}.get(
@@ -3019,7 +3023,7 @@ def cmd_pair(ddir: str, args: argparse.Namespace, started_at: Optional[str] = No
     if "previous" in reply and "previous_token" in fields:
         fresh = reply.get("previous") != "same_account"
     else:
-        fresh = bool(prev) and (prev.get("origin") != site or prev.get("account_label") != label)
+        fresh = bool(prev) and (not same_site(prev.get("origin"), site) or prev.get("account_label") != label)
     if prev and fresh:
         stamp = now.replace(":", "").replace("-", "")
         for name in ("outbox", "state.sqlite3", "state.sqlite3-wal", "state.sqlite3-shm"):
@@ -3202,7 +3206,7 @@ def cmd_line(args: argparse.Namespace) -> int:
                       started_at=started_at, from_line=True)
         if rc == 3:
             return rc
-        if rc == 6 and not repair:
+        if rc == 6:
             return rc
         remember_code(ddir, digest)
         if rc != 0:
@@ -3263,7 +3267,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--endpoint", metavar="URL", help="the Hours site address, for example https://hours.example")
     ap.add_argument("--yes", action="store_true", help="with --pair: confirm the first upload and send at once")
     ap.add_argument("--repair", action="store_true",
-                    help="with --pair: switch a computer that is already paired to the account of this code")
+                    help="with --pair: pair even though this computer is paired with a different site (it never "
+                         "moves a computer of another account)")
     ap.add_argument("--confirm", action="store_true", help="confirm the first upload, then run one full pass")
     ap.add_argument("--line", nargs="+", metavar="VALUE",
                     help="what the Hours install line runs: SITE CODE [CLOCK] [repair]; pairs, then sends in the "

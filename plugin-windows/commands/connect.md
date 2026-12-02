@@ -29,6 +29,8 @@ Follow these steps exactly. Do not run any other command, and do not read, open 
 
    Add ` --repair` to the end of that command only when the third word is exactly `repair`, or when the step below tells you to after the user said yes.
 
-3. If the command's last JSON line has `"error": "already_paired"`, this computer is already connected to an Hours account (the plain-text lines name it). The pairing code was not used. Show the user those lines and ask: "Switch this computer to the new account?" Do nothing else until they answer. If they say yes, run the same command again with ` --repair` added. If they say no, stop; this computer stays as it was. Never add `--repair` without a clear yes from the user in this chat.
+3. If the command's last JSON line has `"error": "already_paired"`, this computer is already connected to an Hours account on a different site (the plain-text lines name it). The pairing code was not used. Show the user those lines and ask: "Switch this computer to the new account?" Do nothing else until they answer. If they say yes, run the same command again with ` --repair` added. If they say no, stop; this computer stays as it was. Never add `--repair` without a clear yes from the user in this chat.
+
+   If the last JSON line has `"error": "paired_elsewhere"`, this computer is connected to another Hours account. Show the user only the plain-text line it printed and stop. Do not run anything again, and never add `--repair`: only that other account can disconnect this computer.
 
 4. Show the user the plain-text lines the command printed (not the JSON lines). If it failed, show its message and stop. Otherwise tell the user their score appears on the Hours page in their browser, and that new sessions are sent each time a Claude Code session starts or ends.
