@@ -58,6 +58,8 @@ def chat_prose(msg: Dict[str, Any]) -> str:
     parts: List[str] = []
     if isinstance(msg.get("text"), str):
         parts.append(msg["text"])
+    if isinstance(msg.get("message"), str):
+        parts.append(msg["message"])
     content = msg.get("content")
     if isinstance(content, list):
         for b in content:

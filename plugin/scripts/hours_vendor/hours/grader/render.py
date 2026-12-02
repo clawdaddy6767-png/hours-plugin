@@ -721,7 +721,7 @@ def build_windows(session: Session, surface: str = "claude_code", rendered: Opti
                         ended=_iso(max(stamps)) if stamps else None, project_key=pkey))
     _attach_context(rd, out)
     return out
-SURFACES = ("claude_code", "claude_ai", "chatgpt", "codex", "gemini_app", "gemini_cli", "antigravity",
+SURFACES = ("claude_code", "claude_ai", "grok", "chatgpt", "codex", "gemini_app", "gemini_cli", "antigravity",
             "copilot_consumer", "copilot_cli", "cursor", "opencode", "pi", "hermes", "openclaw",
             "nanoclaw", "aider", "cline", "roo_code", "continue_dev", "goose", "qwen_code", "zed",
             "claude_cowork")

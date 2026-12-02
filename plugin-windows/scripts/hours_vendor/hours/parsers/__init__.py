@@ -9,6 +9,7 @@ from .copilot_csv import parse_copilot_csv
 from .cursor import parse_cursor_composer, parse_cursor_transcript
 from .gemini_cli import parse_gemini_cli_file
 from .gemini_takeout import parse_takeout
+from .grok_export import parse_grok_export
 from .hermes import parse_hermes_session
 from .nanoclaw import parse_nanoclaw_session
 from .openclaw import parse_openclaw_session
@@ -25,6 +26,7 @@ __all__ = [
     "parse_antigravity_conversation",
     "parse_copilot_session",
     "parse_chatgpt_export",
+    "parse_grok_export",
     "parse_takeout",
     "parse_copilot_csv",
     "parse_cursor_composer",

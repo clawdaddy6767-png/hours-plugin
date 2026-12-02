@@ -6,7 +6,7 @@ import tarfile
 import zipfile
 from dataclasses import dataclass
 from typing import List, Optional
-from . import antigravity, chatgpt_export, codex, copilot_cli, copilot_csv, gemini_cli, gemini_takeout
+from . import antigravity, chatgpt_export, codex, copilot_cli, copilot_csv, gemini_cli, gemini_takeout, grok_export
 @dataclass(frozen=True)
 class SourceInfo:
     source: str
@@ -19,6 +19,8 @@ SOURCE_TABLE: List[SourceInfo] = [
                "Hours plugin for Claude Code (session start/end hooks) plus a scan of this computer; hand upload"),
     SourceInfo("claude_ai", "Anthropic", "claude.ai", "export",
                "Upload (Settings > Privacy > Export data)"),
+    SourceInfo("grok", "X.AI", "Grok", "export",
+               "Upload (grok.com > Settings > Data Controls > Download account data; only prod-grok-backend.json is kept)"),
     SourceInfo("chatgpt", "OpenAI", "ChatGPT", "export",
                "Upload (Settings > Data controls > Export data)"),
     SourceInfo("codex", "OpenAI", "Codex CLI", "transcript",
@@ -68,8 +70,8 @@ BY_SOURCE = {s.source: s for s in SOURCE_TABLE}
 ALL_SOURCES = tuple(s.source for s in SOURCE_TABLE)
 CLI_SOURCES = ("claude_code", "codex", "gemini_cli", "antigravity", "copilot_cli", "cursor", "opencode", "pi", "hermes",
                "openclaw", "nanoclaw")
-EXPORT_SOURCES = ("claude_ai", "chatgpt", "gemini_app", "copilot_consumer")
-CHAT_SURFACES = ("claude_ai", "chatgpt", "gemini_app", "copilot_consumer")
+EXPORT_SOURCES = ("claude_ai", "grok", "chatgpt", "gemini_app", "copilot_consumer")
+CHAT_SURFACES = ("claude_ai", "grok", "chatgpt", "gemini_app", "copilot_consumer")
 def product_name(source: str) -> str:
     info = BY_SOURCE.get(source)
     return info.product if info else source
@@ -110,6 +112,8 @@ def sniff_json(head: bytes) -> Optional[str]:
     obj = _first_json_object(head)
     if obj is None:
         text = head.decode("utf-8-sig", "replace")
+        if grok_export.looks_like_grok_head(text):
+            return "grok"
         if '"mapping"' in text and ('"current_node"' in text or '"create_time"' in text):
             return "chatgpt"
         if '"chat_messages"' in text:
@@ -123,6 +127,8 @@ def sniff_json(head: bytes) -> Optional[str]:
         obj = obj["conversations"][0] if isinstance(obj["conversations"][0], dict) else obj
     if chatgpt_export.looks_like_chatgpt(obj):
         return "chatgpt"
+    if grok_export.looks_like_grok(obj):
+        return "grok"
     if "chat_messages" in obj or ("uuid" in obj and "name" in obj and "account" in obj):
         return "claude_ai"
     hdr = str(obj.get("header") or "") + " " + " ".join(str(x) for x in obj.get("products") or [])
@@ -130,6 +136,8 @@ def sniff_json(head: bytes) -> Optional[str]:
         return "gemini_app"
     return None
 def sniff_names(names: List[str]) -> Optional[str]:
+    if any(grok_export.is_grok_name(n) for n in names):
+        return "grok"
     if any(gemini_takeout.is_gemini_activity(n) for n in names):
         return "gemini_app"
     bases = [os.path.basename(n.replace("\\", "/")).lower() for n in names]

@@ -262,7 +262,20 @@ def _chat_messages(conv: Dict[str, Any]) -> Tuple[str, List[Any]]:
         nodes = [n for n in conv["mapping"].values() if isinstance(n, dict) and isinstance(n.get("message"), dict)]
         nodes.sort(key=lambda n: (n["message"].get("create_time") or 0))
         return "mapping", nodes
+    if isinstance(conv.get("conversation"), dict) and isinstance(conv.get("responses"), list):
+        wraps = [w for w in conv["responses"] if isinstance(w, dict) and isinstance(w.get("response"), dict)]
+        wraps.sort(key=lambda w: _grok_ms(w["response"].get("create_time")))
+        return "responses", wraps
     return "", []
+def _grok_ms(v: Any) -> float:
+    if isinstance(v, dict):
+        v = v.get("$date", v.get("$numberLong"))
+        if isinstance(v, dict):
+            v = v.get("$numberLong")
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return 0.0
 CHAT_TITLE_KEYS = ("name", "summary", "title")
 def _clear_titles(obj: Dict[str, Any], any_removed: bool) -> None:
     for k in CHAT_TITLE_KEYS:
@@ -275,7 +288,7 @@ def remove_chat_health(obj: Dict[str, Any]) -> int:
         _clear_titles(obj, False)
         return 0
     seg = health_raw.Segmenter("chat")
-    items = [m["message"] if kind == "mapping" else m for m in msgs]
+    items = [m["message"] if kind == "mapping" else m["response"] if kind == "responses" else m for m in msgs]
     kept_ids = set()
     for it in items:
         for k in seg.feed(it):
@@ -285,11 +298,18 @@ def remove_chat_health(obj: Dict[str, Any]) -> int:
     if seg.removed:
         if kind == "chat_messages":
             obj["chat_messages"] = _collapse(list(msgs), kept_ids)
+        elif kind == "responses":
+            for w in msgs:
+                if id(w["response"]) not in kept_ids:
+                    w["response"] = dict(health_raw.REMOVED)
+                    w.pop("share_link", None)
         else:
             for node in msgs:
                 if id(node["message"]) not in kept_ids:
                     node["message"] = dict(health_raw.REMOVED)
     _clear_titles(obj, bool(seg.removed))
+    if kind == "responses":
+        _clear_titles(obj["conversation"], bool(seg.removed))
     return seg.removed
 def build_conversation(conv: Dict[str, Any], *, source: str, session_id: str, revision: int = 1,
                        collector: Dict[str, Any], captured_at: Optional[str] = None,

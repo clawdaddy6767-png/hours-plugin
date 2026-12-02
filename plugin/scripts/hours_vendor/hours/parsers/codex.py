@@ -3,7 +3,8 @@ import os
 import re
 from datetime import datetime
 from typing import Any, Dict, Iterator, List, Optional, Tuple
-from ..model import Attachment, Session, Tokens, Turn, parse_ts, patch_lines_added
+from ..model import (CODEX_LIMIT_REACHED, CODEX_PAID_PLANS, Attachment, Session, Tokens, Turn, limit_hour_key,
+                     codex_usage_limit_error, codex_window_key, parse_ts, patch_lines_added)
 from . import launched_from as _launched
 from ._common import (DEFAULT_TOOL_RESULT_CHARS, background_requested, as_uuid, bump, encode_project_dir, iter_jsonl, json_size, make_tool,
                       open_binary, parse_args, set_command, set_text, ZstdUnavailable)
@@ -164,6 +165,9 @@ class _Parser:
         self.first_ts: Optional[datetime] = None
         self.last_ts: Optional[datetime] = None
         self.meta_seen = False
+        self.rate_limits: Optional[Dict[str, Any]] = None
+        self.plan_type: Optional[str] = None
+        self.limit_windows: List[int] = []
     def turn(self, role: str, kind: str, ts: Any, text: Optional[str] = None) -> Turn:
         self.n += 1
         t = Turn(id="%s#%d" % (self.s.id or "codex", self.n), role=role, kind=kind, timestamp=parse_ts(ts))
@@ -371,6 +375,13 @@ class _Parser:
             msg = p.get("message")
             self.agent_events.append((ts, msg if isinstance(msg, str) else ""))
         elif et == "token_count":
+            rl = p.get("rate_limits")
+            if isinstance(rl, dict):
+                self.rate_limits = rl
+                if isinstance(rl.get("plan_type"), str):
+                    self.plan_type = rl["plan_type"].lower()
+                if rl.get("rate_limit_reached_type") in CODEX_LIMIT_REACHED:
+                    self.limit_hit(ts)
             info = p.get("info") if isinstance(p.get("info"), dict) else {}
             total = _usage(info.get("total_token_usage"))
             last = _usage(info.get("last_token_usage"))
@@ -405,6 +416,8 @@ class _Parser:
             t = self.turn("system", "interrupt", ts)
             t.extra["reason"] = p.get("reason")
         elif et in ("error", "stream_error"):
+            if et == "error" and codex_usage_limit_error(p.get("codex_error_info")):
+                self.limit_hit(ts)
             t = self.turn("system", "error", ts)
             msg = p.get("message")
             t.char_count = len(msg) if isinstance(msg, str) else 0
@@ -412,8 +425,16 @@ class _Parser:
             bump(self.types, "event:context_compacted")
         else:
             bump(self.types, "event:%s" % et)
+    def limit_hit(self, ts: Any) -> None:
+        k = codex_window_key(self.rate_limits) or limit_hour_key(ts)
+        if k and k not in self.limit_windows:
+            self.limit_windows.append(k)
     def finish(self, fid: Optional[str], warnings: List[str]) -> Session:
         s = self.s
+        if self.plan_type:
+            s.metadata["plan_type"] = self.plan_type
+        if self.limit_windows and self.plan_type in CODEX_PAID_PLANS:
+            s.metadata["usage_limit_windows"] = sorted(self.limit_windows)
         meta_id = s.metadata.get("meta_id")
         s.id = as_uuid(meta_id or fid, "codex", self.path)
         s.metadata["filename_id"] = fid

@@ -4,7 +4,8 @@ import os
 import re
 from collections import Counter
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple, Sequence, Union
-from ..model import Attachment, Session, Tokens, ToolInfo, Turn, categorize_tool, edit_lines_added, parse_ts
+from ..model import (Attachment, Session, Tokens, ToolInfo, Turn, categorize_tool, claude_code_limit_key,
+                     edit_lines_added, parse_ts)
 from . import launched_from as _launched
 DEFAULT_ROOT = os.path.expanduser("~/.claude/projects")
 DEFAULT_TOOL_RESULT_CHARS = 4000
@@ -253,6 +254,12 @@ class _FileParser:
         mid = msg.get("id")
         rid = rec.get("requestId")
         is_err = bool(rec.get("isApiErrorMessage")) or model == "<synthetic>"
+        if is_err:
+            limit = claude_code_limit_key(rec)
+            if limit:
+                wins = self.meta.setdefault("usage_limit_windows", [])
+                if limit not in wins:
+                    wins.append(limit)
         effort = rec.get("perTurnEffort") if isinstance(rec.get("perTurnEffort"), str) else rec.get("effort")
         content = msg.get("content")
         if isinstance(content, str):

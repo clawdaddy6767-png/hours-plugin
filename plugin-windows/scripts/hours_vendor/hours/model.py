@@ -328,6 +328,55 @@ def call_lines(session: "Session") -> List[Tuple[Optional[str], int]]:
             and not (t.tool.id and t.tool.id in failed)]
 def session_lines_added(session: "Session") -> int:
     return sum(n for _id, n in call_lines(session))
+LIMIT_KEY_MIN = 1_500_000_000
+LIMIT_KEY_MAX = 4_100_000_000
+LIMIT_WINDOWS_MAX = 2_000
+def limit_hour_key(ts: Any) -> Optional[int]:
+    t = parse_ts(ts) if not isinstance(ts, datetime) else ts
+    if t is None:
+        return None
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    sec = int(t.timestamp())
+    return sec - sec % 3600
+def _epoch(v: Any) -> Optional[int]:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    v = int(v)
+    return v if LIMIT_KEY_MIN <= v <= LIMIT_KEY_MAX else None
+def claude_code_limit_key(rec: Dict[str, Any]) -> Optional[int]:
+    if not isinstance(rec, dict) or rec.get("isApiErrorMessage") is not True or rec.get("error") != "rate_limit":
+        return None
+    q = rec.get("quotaLimits")
+    if not isinstance(q, dict) or q.get("status") != "rejected":
+        return None
+    return _epoch(q.get("resetsAt")) or limit_hour_key(rec.get("timestamp"))
+CODEX_PAID_PLANS = frozenset({"plus", "pro", "prolite", "go", "team", "business", "enterprise", "edu", "education"})
+CODEX_LIMIT_REACHED = frozenset({"rate_limit_reached", "workspace_owner_usage_limit_reached",
+                                 "workspace_member_usage_limit_reached"})
+def codex_usage_limit_error(info: Any) -> bool:
+    if isinstance(info, dict):
+        return any(codex_usage_limit_error(k) for k in info)
+    return isinstance(info, str) and info.replace("_", "").lower() == "usagelimitexceeded"
+def codex_window_key(rate_limits: Any) -> Optional[int]:
+    if not isinstance(rate_limits, dict):
+        return None
+    wins = [w for w in (rate_limits.get("primary"), rate_limits.get("secondary")) if isinstance(w, dict)]
+    wins.sort(key=lambda w: float(w.get("used_percent") or 0) if isinstance(w.get("used_percent"), (int, float))
+              else 0.0, reverse=True)
+    for w in wins:
+        k = _epoch(w.get("resets_at"))
+        if k:
+            return k
+    return None
+def usage_limit_windows(session: "Session") -> List[int]:
+    keys = set()
+    for s in session.iter_sessions():
+        for k in s.metadata.get("usage_limit_windows") or []:
+            k = _epoch(k)
+            if k:
+                keys.add(k)
+    return sorted(keys)[:LIMIT_WINDOWS_MAX]
 _TEST_CMD_RE = re.compile(r"\b(pytest|unittest|npm (run )?test|yarn test|pnpm test|go test|cargo test|jest|vitest|mocha|rspec|phpunit|mvn test|gradle test|make test|tox)\b")
 _GIT_CMD_RE = re.compile(r"(^|[;&|\s])git\s+(commit|push|merge|rebase|checkout|switch|pull)\b")
 def compute_signals(session: Session, idle_cutoff: timedelta = timedelta(minutes=5), earlier_chats: int = 0
@@ -344,6 +393,7 @@ def compute_signals(session: Session, idle_cutoff: timedelta = timedelta(minutes
     wall = session.wall_time()
     modes = [t.permission_mode for t in main if t.permission_mode]
     mode_changes = sum(1 for a, b in zip(modes, modes[1:]) if a != b)
+    limit_windows = usage_limit_windows(session)
     return {
         "source": session.source,
         "human_prompts": len(prompts),
@@ -389,6 +439,8 @@ def compute_signals(session: Session, idle_cutoff: timedelta = timedelta(minutes
         "queued_prompts": sum(1 for t in main if t.is_human_input and t.extra.get("queued")),
         "active_spans": active_spans([t.timestamp for t in main if t.timestamp and not t.is_sidechain]),
         "lines_added": session_lines_added(session),
+        "usage_limit_hits": len(limit_windows),
+        "usage_limit_windows": limit_windows,
     }
 EST_CHARS_PER_TOKEN = 4
 EST_CONTEXT_CAP_TOKENS = 128_000
