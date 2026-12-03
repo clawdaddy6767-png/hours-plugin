@@ -1336,7 +1336,8 @@ class Server:
         if origin_of(url) != self.origin:
             raise TokenOriginError()
         headers = {"Authorization": "Bearer " + self._token, "Content-Type": "application/json",
-                   "X-Hours-Plugin-Version": plugin_version(), "Accept": "application/json"}
+                   "X-Hours-Plugin-Version": plugin_version(), "X-Hours-Machine": machine_id(),
+                   "Accept": "application/json"}
         if gz:
             headers["Content-Encoding"] = "gzip"
             headers["X-Hours-Bundle-Format"] = BUNDLE_FORMAT
@@ -2124,6 +2125,37 @@ LOCAL_CATEGORIES = ("claude_code_history", "claude_code_local", "claude_desktop"
 def _machine_key() -> str:
     return hashlib.sha256(("%s\n%s" % (os.path.expanduser("~"), socket.gethostname())).encode("utf-8", "replace")
                           ).hexdigest()
+_MACHINE_ID: List[str] = []
+def _hardware_id() -> str:
+    try:
+        if sys.platform == "darwin":
+            import subprocess
+            out = subprocess.run(["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"], capture_output=True,
+                                 text=True, timeout=5, stdin=subprocess.DEVNULL).stdout
+            m = re.search(r'"IOPlatformUUID"\s*=\s*"([0-9A-Fa-f-]{16,64})"', out or "")
+            return m.group(1).upper() if m else ""
+        if os.name == "nt":
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography", 0,
+                                winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)) as k:
+                return str(winreg.QueryValueEx(k, "MachineGuid")[0]).strip()
+        for path in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+            try:
+                with open(path, "r") as fh:
+                    v = fh.read().strip()
+                if v:
+                    return v
+            except OSError:
+                continue
+    except Exception:
+        return ""
+    return ""
+def machine_id() -> str:
+    if not _MACHINE_ID:
+        hw = _hardware_id() or ("host:" + socket.gethostname())
+        _MACHINE_ID.append(hashlib.sha256(("hours-machine/1\n%s\n%s" % (hw, os.path.expanduser("~")))
+                                          .encode("utf-8", "replace")).hexdigest())
+    return _MACHINE_ID[0]
 def local_record_id(category: str) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, "hours-local/%s/%s" % (category, _machine_key())))
 def _desktop_bases() -> List[str]:
@@ -2961,7 +2993,7 @@ def cmd_pair(ddir: str, args: argparse.Namespace, started_at: Optional[str] = No
               "again." % (site, int(wake_seconds()))], {"paired": False, "error": "site_unreachable"})
         return 3
     fields: Dict[str, Any] = {"code": code, "plugin_version": plugin_version(), "os": os_label(),
-                              "started_at": started_at}
+                              "started_at": started_at, "machine_id": machine_id()}
     if prev and same_site(prev.get("origin"), site) and TOKEN_RE.match(str(prev.get("device_token") or "")):
         fields["previous_token"] = str(prev["device_token"])
     headers = {"Content-Type": "application/json", "Accept": "application/json",
@@ -2979,6 +3011,7 @@ def cmd_pair(ddir: str, args: argparse.Namespace, started_at: Optional[str] = No
                      {"paired": False, "error": "already_paired", "account_label": who, "site": site})
                 return 6
             fields.pop("previous_token", None)
+            fields.pop("machine_id", None)
             _st, reply = http_call("POST", site + "/api/v1/devices/pair", body=_json_body(fields),
                                    timeout=FIRST_REQUEST_TIMEOUT, headers=headers)
     except HttpStatus as e:
