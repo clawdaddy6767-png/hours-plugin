@@ -377,6 +377,19 @@ def usage_limit_windows(session: "Session") -> List[int]:
             if k:
                 keys.add(k)
     return sorted(keys)[:LIMIT_WINDOWS_MAX]
+IMAGE_TOOL_RE = re.compile(r"(generate|create|edit|make|gen)[_\-. ]?images?\b|\bimages?[_\-. ]?(gen|edit|creat)|text2im|imagegen|"
+                           r"dall[-_. ]?e|\bimagen\b|gpt[-_. ]?image|nano[-_. ]?banana", re.I)
+def is_image_tool(name: Any) -> bool:
+    return isinstance(name, str) and bool(IMAGE_TOOL_RE.search(name))
+def session_images_generated(session: "Session") -> int:
+    subs = list(session.iter_sessions())
+    if any(isinstance(s.metadata.get("images_generated"), int) for s in subs):
+        return sum(int(s.metadata.get("images_generated") or 0) for s in subs)
+    turns = list(session.iter_turns(recursive=True))
+    failed = {t.tool.id for t in turns
+              if t.kind == "tool_result" and t.tool and t.tool.id and (t.tool.is_error or t.tool.is_rejected)}
+    return sum(1 for t in turns if t.kind == "tool_call" and t.tool and is_image_tool(t.tool.name)
+               and not (t.tool.id and t.tool.id in failed))
 _TEST_CMD_RE = re.compile(r"\b(pytest|unittest|npm (run )?test|yarn test|pnpm test|go test|cargo test|jest|vitest|mocha|rspec|phpunit|mvn test|gradle test|make test|tox)\b")
 _GIT_CMD_RE = re.compile(r"(^|[;&|\s])git\s+(commit|push|merge|rebase|checkout|switch|pull)\b")
 def compute_signals(session: Session, idle_cutoff: timedelta = timedelta(minutes=5), earlier_chats: int = 0
@@ -439,6 +452,7 @@ def compute_signals(session: Session, idle_cutoff: timedelta = timedelta(minutes
         "queued_prompts": sum(1 for t in main if t.is_human_input and t.extra.get("queued")),
         "active_spans": active_spans([t.timestamp for t in main if t.timestamp and not t.is_sidechain]),
         "lines_added": session_lines_added(session),
+        "images_generated": session_images_generated(session),
         "usage_limit_hits": len(limit_windows),
         "usage_limit_windows": limit_windows,
     }

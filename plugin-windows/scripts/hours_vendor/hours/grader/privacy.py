@@ -266,6 +266,18 @@ def _gps_ok(a: str, b: str, text: str, s: int, e: int) -> bool:
     if re.search(r"\d[ \t]*,[ \t]*$", before) or re.match(r"[ \t]*,[ \t]*[-+]?\d", after):
         return False
     return True
+def _gps_matches(text: str) -> int:
+    n = 0
+    if _GPS_GATE.search(text):
+        n += len(GPS_LABELED_RE.findall(text))
+        n += sum(1 for m in GPS_PAIR_RE.finditer(text) if _gps_ok(m.group("a"), m.group("b"), m.string, m.start(), m.end()))
+    if "°" in text:
+        n += len(GPS_DMS_RE.findall(text))
+    return n
+def gps_count(text: str) -> int:
+    return _gps_matches(text) if text else 0
+def has_gps(text: str) -> bool:
+    return bool(text) and _gps_matches(text) > 0
 _CLEAN: set = set()
 _CLEAN_SIZE = [0]
 CLEAN_MAX_CHARS = 8_000_000
@@ -376,14 +388,9 @@ class Scrubber:
             if "-" in text:
                 text = EIN_RE.sub(lambda m: self._tier("TAX_ID", m.group(0))
                                   if _free(m, "-") and m.group(1) in _EIN_PREFIXES else m.group(0), text)
-            if _GPS_GATE.search(text):
-                text = GPS_LABELED_RE.sub(lambda m: m.group(0)[:m.start("v") - m.start()]
-                                          + self._tier("LOCATION", m.group("v")), text)
-                text = GPS_PAIR_RE.sub(lambda m: self._tier("LOCATION", m.group(0))
-                                       if _gps_ok(m.group("a"), m.group("b"), m.string, m.start(), m.end())
-                                       else m.group(0), text)
-            if "°" in text:
-                text = GPS_DMS_RE.sub(lambda m: self._tier("LOCATION", m.group(0)), text)
+            n_gps = gps_count(text)
+            if n_gps:
+                self.tier_counts["LOCATION"] = self.tier_counts.get("LOCATION", 0) + n_gps
         return text
     def scrub_safe(self, text: str | None) -> str | None:
         if not text:

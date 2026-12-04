@@ -56,6 +56,20 @@ def _content(msg: Dict[str, Any]) -> Tuple[str, str, List[Attachment]]:
     text, n_media = strip_data_uris("\n".join(texts))
     atts.extend(Attachment(kind="image") for _ in range(n_media))
     return ct, text, atts
+def generated_images(msg: Dict[str, Any]) -> List[str]:
+    author = msg.get("author") if isinstance(msg.get("author"), dict) else {}
+    if author.get("role") == "user":
+        return []
+    c = msg.get("content") if isinstance(msg.get("content"), dict) else {}
+    out: List[str] = []
+    dalle_tool = "dalle" in str(author.get("name") or "").lower() or "text2im" in str(msg.get("recipient") or "")
+    for i, p in enumerate(c.get("parts") or []):
+        if not isinstance(p, dict) or "image" not in str(p.get("content_type") or ""):
+            continue
+        pm = p.get("metadata") if isinstance(p.get("metadata"), dict) else {}
+        if dalle_tool or isinstance(pm.get("dalle"), dict) or isinstance(pm.get("generation"), dict):
+            out.append(str(p.get("asset_pointer") or "%s:%d" % (msg.get("id"), i)))
+    return out
 def _file_attachments(meta: Dict[str, Any]) -> List[Attachment]:
     out = []
     for a in meta.get("attachments") or []:
@@ -146,6 +160,7 @@ def conversation_to_session(conv: Dict[str, Any], *, keep_text: bool = True,
             elif any(r == "user" for r in rs):
                 edits += 1
     pending: Dict[str, List[Turn]] = {}
+    images: set = set()
     n = 0
     last_ts = s.started_at
     def add(role: str, kind: str, k: str, msg: Dict[str, Any]) -> Turn:
@@ -166,6 +181,7 @@ def conversation_to_session(conv: Dict[str, Any], *, keep_text: bool = True,
         author = msg.get("author") if isinstance(msg.get("author"), dict) else {}
         role = str(author.get("role") or "")
         bump(roles, role or "none")
+        images.update(generated_images(msg))
         meta = msg.get("metadata") if isinstance(msg.get("metadata"), dict) else {}
         ct, text, atts = _content(msg)
         recipient = str(msg.get("recipient") or "all")
@@ -226,6 +242,7 @@ def conversation_to_session(conv: Dict[str, Any], *, keep_text: bool = True,
                 t.char_count = len(text)
         else:
             bump(unknown, "role:" + role)
+    s.metadata["images_generated"] = len(images)
     upd = parse_ts(conv.get("update_time"))
     s.ended_at = max([x for x in (last_ts, upd) if x is not None], default=None)
     s.metadata.update({

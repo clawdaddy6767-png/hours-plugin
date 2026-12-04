@@ -1754,7 +1754,10 @@ def skill_counts(session) -> Dict[str, int]:
             counts[n] = counts.get(n, 0) + 1
     return counts
 PERMANENT_REJECT = {400, 413, 415, 422}
+BUNDLE_GZ_CAP = 15 * 1024 * 1024
 SECURITY_STOPS = ("token_refused", "redirect_refused", "origin_mismatch")
+def too_big_for_site(gz_bytes: int) -> bool:
+    return gz_bytes > BUNDLE_GZ_CAP
 class Delivery:
     def __init__(self, ddir: str, server: Server, batch_id: str, prog: Progress, sessions_total: int,
                  raw_total: int) -> None:
@@ -2743,7 +2746,7 @@ def run_once(ddir: str, args: argparse.Namespace, trigger: str, server: Optional
     os.makedirs(outbox, mode=0o700, exist_ok=True)
     summary: Dict[str, Any] = {"trigger": trigger, "candidates": 0, "packaged": 0, "errors": 0, "quarantined": 0,
                                "units": 0, "dropped_turns": 0, "final_pass_hits": 0, "residual_hits": 0,
-                               "skipped_empty": 0, "skipped_compressed": 0, "by_tool": {}, "cached": 0}
+                               "skipped_empty": 0, "skipped_compressed": 0, "skipped_too_big": 0, "by_tool": {}, "cached": 0}
     timing: Dict[str, float] = {}
     stage_cpu: Dict[str, float] = {}
     delivery: Optional[Delivery] = None
@@ -2837,6 +2840,12 @@ def run_once(ddir: str, args: argparse.Namespace, trigger: str, server: Optional
                     continue
                 name = "%s.r%d.%s.json" % (sid, st["revision"], r["bundle_id"][:8])
                 gz_bytes = len(gzip.compress(data, compresslevel=6, mtime=0))
+                if too_big_for_site(gz_bytes):
+                    state.mark_seen(c.key, c.signature)
+                    summary["skipped_too_big"] += 1
+                    log.error("session %s skipped: its bundle is %s compressed, over the site's %s limit",
+                              c.label, human_bytes(gz_bytes), human_bytes(BUNDLE_GZ_CAP))
+                    continue
                 write_atomic(_meta_path(outbox, name), _json_body({"raw_bytes": c.raw_bytes, "gz_bytes": gz_bytes}))
                 write_atomic(os.path.join(outbox, name), data)
                 gz_total += gz_bytes
@@ -3365,7 +3374,7 @@ def _report(summary: Dict[str, Any], site: Optional[str]) -> List[str]:
 PASS_FILE = "pass_started"
 COALESCE_HOOKS = ("SessionStart", "Stop")
 RUN_MARK = "run_unfinished.json"
-REPORT_SKIPS = ("skipped_icloud", "skipped_compressed", "skipped_empty", "quarantined")
+REPORT_SKIPS = ("skipped_icloud", "skipped_compressed", "skipped_empty", "skipped_too_big", "quarantined")
 REPORT_FAILS = {"errors": "clean_error", "failed": "send_failed", "rejected": "rejected",
                 "not_accepted": "not_accepted", "demo_only": "demo_only"}
 _CODE_RE = re.compile(r"^[a-z0-9_]{1,40}$")

@@ -26,7 +26,7 @@ in the plugin's data folder.
 
 Your sessions from the tools above, with passwords and keys removed on your computer first: once when the line runs, then each time a Claude Code
 session starts or ends. Passwords, keys and tokens, ID, bank and card
-numbers, health records, GPS coordinates and attachments are removed on your computer before anything is sent.
+numbers, health records and attachments are removed on your computer before anything is sent.
 With each copy goes a text-free outline of the session file (record ids, times,
 token counts and hashes) and the names of your AI config files (for example CLAUDE.md, your skill, command,
 agent, hook and MCP server names), never their contents.
