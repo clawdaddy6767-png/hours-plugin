@@ -3,6 +3,7 @@ import json
 import os
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from ..model import Attachment, Session, Tokens, Turn, parse_ts
+from ._lines import note_lines
 from ._common import (DEFAULT_TOOL_RESULT_CHARS, as_uuid, bump, encode_project_dir, iter_jsonl, json_size, make_tool,
                       set_command, set_text)
 SOURCE = "qwen_code"
@@ -146,6 +147,7 @@ def _parse_legacy(path: str, *, keep_text: bool, tool_result_chars: Optional[int
                 c = add("assistant", "tool_call", tc.get("timestamp") or m.get("timestamp"), m.get("id"))
                 c.tool = make_tool(tc.get("name"), call_id=cid, args=tc.get("args"))
                 c.char_count = json_size(tc.get("args"))
+                note_lines(c, tc.get("name"), tc.get("args"))
                 c.model = m.get("model") if isinstance(m.get("model"), str) else None
                 first = first or c
                 if tc.get("result") is not None or tc.get("status") in ("success", "error", "cancelled"):
@@ -252,6 +254,7 @@ def parse_qwen_session(path: str, *, keep_text: bool = True,
                     c = add("assistant", "tool_call", rec)
                     c.tool = make_tool(fc.get("name"), call_id=cid, args=fc.get("args"))
                     c.char_count = json_size(fc.get("args"))
+                    note_lines(c, fc.get("name"), fc.get("args"))
                     if cid:
                         calls[cid] = c
                     first = first or c

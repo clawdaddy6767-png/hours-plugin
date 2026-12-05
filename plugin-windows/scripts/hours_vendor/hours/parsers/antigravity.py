@@ -2,6 +2,7 @@ from __future__ import annotations
 import os
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from ..model import Attachment, Session, Turn, parse_ts
+from ._lines import note_lines
 from ._common import (DEFAULT_TOOL_RESULT_CHARS, UUID_RE, as_uuid, bump, iter_jsonl, json_size, make_tool, parse_args,
                       set_command, set_text)
 SOURCE = "antigravity"
@@ -144,6 +145,7 @@ def parse_antigravity_conversation(path: str, *, keep_text: bool = True,
                 c = add("assistant", "tool_call", st)
                 c.tool = make_tool(name, call_id=cid or "%s.s%s.%d" % (sid, st.get("step_index"), k), args=args)
                 c.char_count = json_size(args)
+                note_lines(c, name, args)
                 pending.append(c)
             if status == "ERROR":
                 e = add("system", "error", st)
@@ -165,6 +167,7 @@ def parse_antigravity_conversation(path: str, *, keep_text: bool = True,
             call = add("assistant", "tool_call", st)
             call.tool = make_tool(name, call_id="%s.s%s" % (sid, st.get("step_index")), args=st.get("args"))
             call.extra["from_step"] = True
+            note_lines(call, name, st.get("args"))
         else:
             pending.remove(call)
         r = add("tool_result", "tool_result", st)

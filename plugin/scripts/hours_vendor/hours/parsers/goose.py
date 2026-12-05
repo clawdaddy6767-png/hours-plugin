@@ -6,6 +6,7 @@ import sys
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from ..model import Attachment, Session, Tokens, Turn, parse_ts
 from . import _sqlite
+from ._lines import note_lines
 from ._common import (DEFAULT_TOOL_RESULT_CHARS, bump, encode_project_dir, json_size, make_tool, set_text, stable_uuid,
                       tool_category)
 SOURCE = "goose"
@@ -203,6 +204,7 @@ class _Ingest:
                 c.tool = make_tool(name, call_id=cid, args=val.get("arguments"))
                 c.tool.category, c.tool.mcp_server = _categorize(name)
                 c.char_count = json_size(val.get("arguments"))
+                note_lines(c, name, val.get("arguments"))
                 if tc.get("status") == "error":
                     c.tool.is_error = True
                 if cid:

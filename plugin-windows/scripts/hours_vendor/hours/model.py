@@ -390,6 +390,54 @@ def session_images_generated(session: "Session") -> int:
               if t.kind == "tool_result" and t.tool and t.tool.id and (t.tool.is_error or t.tool.is_rejected)}
     return sum(1 for t in turns if t.kind == "tool_call" and t.tool and is_image_tool(t.tool.name)
                and not (t.tool.id and t.tool.id in failed))
+PLEASE_THANKS_RE = re.compile(r"\b(please|pls|plz|thank\s*you|thankyou|thanks|thx)\b", re.I)
+ABSOLUTELY_RIGHT_RE = re.compile(r"\byou(?:'re|\s+are|re)\s+absolutely\s+(?:right|correct)\b", re.I)
+TOLD_WRONG_PHRASES = (
+    r"(?:that|this)(?:'s|\s+is|s)\s+(?:just\s+|totally\s+|completely\s+|still\s+)?wrong",
+    r"you(?:'re|\s+are|re)\s+(?:just\s+|totally\s+|completely\s+|still\s+)?wrong",
+    r"(?:that|this)(?:'s|\s+is|s)\s+(?:still\s+)?not\s+(?:right|correct)",
+    r"(?:that|this)(?:'s|\s+is|s)\s+(?:still\s+)?incorrect",
+    r"(?:that|this)(?:'s|\s+is|s)\s+not\s+what\s+i\s+(?:asked|wanted|said|meant)",
+    r"you\s+(?:made|have\s+made)\s+a\s+mistake",
+    r"you\s+got\s+(?:that|this)\s+wrong",
+    r"(?:that|this)\s+isn't\s+(?:right|correct)",
+)
+TOLD_WRONG_RE = re.compile(r"\b(?:" + "|".join(TOLD_WRONG_PHRASES) + r")\b", re.I)
+_NEGATED_BEFORE_RE = re.compile(r"(?:\bnot|n't|\bnever|\bif|\bwhether|\bwhy|\bunless|\bwhat\s+if)\s+(?:\w+\s+){0,2}$", re.I)
+_CODE_FENCE_RE = re.compile(r"```.*?(?:```|\Z)", re.S)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+_TAG_BLOCK_RE = re.compile(r"<([A-Za-z][\w:-]*)(?:\s[^>]*)?>.*?</\1\s*>", re.S)
+_QUOTED_LINE_RE = re.compile(r"(?m)^\s*>.*$")
+PASTE_CHARS = 2000
+PASTE_EDGE = 300
+def _own_words(text: str) -> str:
+    t = text.replace("\u2019", "'").replace("\u2018", "'")
+    for rx in (_CODE_FENCE_RE, _INLINE_CODE_RE, _TAG_BLOCK_RE, _QUOTED_LINE_RE):
+        t = rx.sub(" ", t)
+    return t
+def _edges(t: str) -> List[str]:
+    return [t] if len(t) <= PASTE_CHARS else [t[:PASTE_EDGE], t[-PASTE_EDGE:]]
+def says_please_or_thanks(text: Optional[str]) -> bool:
+    return bool(text) and any(PLEASE_THANKS_RE.search(p) for p in _edges(_own_words(text)))
+def says_absolutely_right(text: Optional[str]) -> bool:
+    return bool(text) and bool(ABSOLUTELY_RIGHT_RE.search(text.replace("\u2019", "'").replace("\u2018", "'")))
+def says_you_were_wrong(text: Optional[str]) -> bool:
+    if not text:
+        return False
+    for part in _edges(_own_words(text)):
+        for m in TOLD_WRONG_RE.finditer(part):
+            if not _NEGATED_BEFORE_RE.search(part[max(0, m.start() - 40):m.start()]):
+                return True
+    return False
+def session_phrase_counts(session: "Session") -> Optional[Dict[str, int]]:
+    prompts = session.prompts()
+    replies = [t for t in session.turns if t.kind == "response" and t.role == "assistant" and not t.is_sidechain
+               and t.on_main_branch]
+    if not any(t.text for t in prompts) and not any(t.text for t in replies):
+        return None
+    return {"please_thanks": sum(1 for t in prompts if says_please_or_thanks(t.text)),
+            "absolutely_right": sum(1 for t in replies if says_absolutely_right(t.text)),
+            "told_wrong": sum(1 for t in prompts if says_you_were_wrong(t.text))}
 _TEST_CMD_RE = re.compile(r"\b(pytest|unittest|npm (run )?test|yarn test|pnpm test|go test|cargo test|jest|vitest|mocha|rspec|phpunit|mvn test|gradle test|make test|tox)\b")
 _GIT_CMD_RE = re.compile(r"(^|[;&|\s])git\s+(commit|push|merge|rebase|checkout|switch|pull)\b")
 def compute_signals(session: Session, idle_cutoff: timedelta = timedelta(minutes=5), earlier_chats: int = 0
@@ -453,6 +501,7 @@ def compute_signals(session: Session, idle_cutoff: timedelta = timedelta(minutes
         "active_spans": active_spans([t.timestamp for t in main if t.timestamp and not t.is_sidechain]),
         "lines_added": session_lines_added(session),
         "images_generated": session_images_generated(session),
+        **(session_phrase_counts(session) or {"please_thanks": None, "absolutely_right": None, "told_wrong": None}),
         "usage_limit_hits": len(limit_windows),
         "usage_limit_windows": limit_windows,
     }

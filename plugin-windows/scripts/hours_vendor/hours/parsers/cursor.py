@@ -6,6 +6,7 @@ import sys
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from ..model import Session, Tokens, Turn, parse_ts
 from . import _sqlite
+from ._lines import note_lines, tool_lines
 from ._common import (DEFAULT_TOOL_RESULT_CHARS, as_uuid, bump, iter_jsonl, json_size, make_tool,
                       parse_args, set_command, set_text)
 SOURCE = "cursor"
@@ -220,6 +221,10 @@ def parse_cursor_composer(path: str, composer_id: str, *, keep_text: bool = True
             c = add("assistant", "tool_call", ts, bid)
             c.tool = make_tool(str(tfd["name"]), call_id=cid, args=args)
             c.char_count = json_size(args)
+            if tool_lines(tfd["name"], args):
+                note_lines(c, tfd["name"], args)
+            else:
+                note_lines(c, tfd["name"], parse_args(tfd.get("rawArgs")))
             first = first or c
             status = str(tfd.get("status") or "").lower()
             decision = str(tfd.get("userDecision") or "").lower()
@@ -314,6 +319,7 @@ def parse_cursor_transcript(path: str, *, keep_text: bool = True,
                     c.tool = make_tool(str(b.get("name") or "unknown"), call_id=str(b.get("id") or "") or None,
                                        args=b.get("input"))
                     c.char_count = json_size(b.get("input"))
+                    note_lines(c, c.tool.name, b.get("input"))
                     if c.tool.id:
                         calls[c.tool.id] = c
     for i, t in enumerate(s.turns):

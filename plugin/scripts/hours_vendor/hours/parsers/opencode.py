@@ -5,6 +5,7 @@ import re
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from ..model import Session, Tokens, Turn, parse_ts
 from . import _sqlite
+from ._lines import note_lines
 from ._common import DEFAULT_TOOL_RESULT_CHARS, as_uuid, bump, encode_project_dir, json_size, make_tool, set_command, set_text
 SOURCE = "opencode"
 def data_dir() -> str:
@@ -163,6 +164,7 @@ class _Build:
                 m = re.match(r"^mcp_([^_]+)_", nm)
                 t.tool = make_tool(nm, call_id=cid, args=st.get("input"), mcp_server=m.group(1) if m else None)
                 t.char_count = json_size(st.get("input"))
+                note_lines(t, nm, st.get("input"))
                 status = st.get("status")
                 if status in ("completed", "error") or st.get("output") is not None or st.get("error"):
                     r = self.add("tool_result", "tool_result", tt.get("end") or tt.get("start") or pts, mid)

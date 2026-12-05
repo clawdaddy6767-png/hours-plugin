@@ -4,7 +4,8 @@ import re
 from datetime import datetime
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from ..model import (CODEX_LIMIT_REACHED, CODEX_PAID_PLANS, Attachment, Session, Tokens, Turn, limit_hour_key,
-                     codex_usage_limit_error, codex_window_key, parse_ts, patch_lines_added)
+                     codex_usage_limit_error, codex_window_key, parse_ts)
+from ._lines import code_lines, patch_lines_added, shell_lines
 from . import launched_from as _launched
 from ._common import (DEFAULT_TOOL_RESULT_CHARS, background_requested, as_uuid, bump, encode_project_dir, iter_jsonl, json_size, make_tool,
                       open_binary, parse_args, set_command, set_text, ZstdUnavailable)
@@ -71,6 +72,14 @@ def _patch_summary(patch: str) -> str:
     files = re.findall(r"^\*\*\* (?:Update|Add|Delete) File: (.+)$", patch or "", re.M)
     return ("files=" + ",".join(f.strip() for f in files))[:300] if files else "patch"
 _PATCH_RE = re.compile(r"\*\*\* Begin Patch\n.*?(?:\n\*\*\* End Patch|\Z)", re.S)
+def _shell_cmd(args: Any) -> str:
+    a = parse_args(args)
+    cmd = (a.get("command") if a.get("command") is not None else a.get("cmd")) if isinstance(a, dict) else None
+    if isinstance(cmd, list) and cmd and all(isinstance(x, str) for x in cmd):
+        if os.path.basename(cmd[0]) == "apply_patch" and len(cmd) >= 2:
+            return "*** apply_patch\n" + cmd[1]
+        cmd = cmd[-1] if len(cmd) >= 3 and cmd[1] in ("-lc", "-c") else " ".join(cmd)
+    return cmd if isinstance(cmd, str) else ""
 def _shell_patch(args: Any) -> str:
     a = parse_args(args)
     cmd = (a.get("command") if a.get("command") is not None else a.get("cmd")) if isinstance(a, dict) else None
@@ -81,6 +90,11 @@ def _shell_patch(args: Any) -> str:
     if isinstance(cmd, str) and "apply_patch" in cmd:
         return "\n".join(m.group(0) for m in _PATCH_RE.finditer(cmd))
     return ""
+def _shell_added(args: Any) -> int:
+    cmd = _shell_cmd(args)
+    if cmd.startswith("*** apply_patch\n"):
+        return patch_lines_added(cmd.split("\n", 1)[1])
+    return shell_lines(cmd)
 def _shell_summary(args: Any) -> Optional[str]:
     a = parse_args(args)
     if isinstance(a, dict):
@@ -121,6 +135,11 @@ def _output_text(out: Any) -> Tuple[str, Optional[int]]:
             except ValueError:
                 exit_code = None
     return text, exit_code
+_CODE_FAIL_PREFIXES = ("script failed", "aborted by user", "grpc code-mode host timed out")
+def _code_mode_failed(out: Any) -> bool:
+    texts = [x.get("text") for x in out if isinstance(x, dict)] if isinstance(out, list) else [out]
+    first = next((x for x in texts if isinstance(x, str)), "")
+    return first.lstrip().lower().startswith(_CODE_FAIL_PREFIXES)
 def _usage(u: Any) -> Optional[Tokens]:
     if not isinstance(u, dict):
         return None
@@ -313,7 +332,7 @@ class _Parser:
             action = p.get("action") if isinstance(p.get("action"), dict) else {}
             tool = make_tool("local_shell", call_id=call_id)
             tool.input_summary = _shell_summary({"command": action.get("command")})
-            added = patch_lines_added(_shell_patch({"command": action.get("command")}))
+            added = _shell_added({"command": action.get("command")})
             size = json_size(action)
         elif it == "web_search_call":
             action = p.get("action") if isinstance(p.get("action"), dict) else {}
@@ -325,7 +344,7 @@ class _Parser:
             tool = make_tool(name, call_id=call_id)
             tool.input_summary = _patch_summary(raw) if name == "apply_patch" and isinstance(raw, str) \
                 else make_tool(name, args=raw).input_summary
-            added = patch_lines_added(raw) if name == "apply_patch" else 0
+            added = patch_lines_added(raw) if name == "apply_patch" else code_lines(raw) if name == "exec" else 0
             size = json_size(raw)
         else:
             name = str(p.get("name") or it)
@@ -335,7 +354,10 @@ class _Parser:
             added = 0
             if tool.category == "shell":
                 tool.input_summary = _shell_summary(args) or tool.input_summary
-                added = patch_lines_added(_shell_patch(args))
+                added = _shell_added(args)
+            if name in ("js", "exec"):
+                a = parse_args(args)
+                added = code_lines(a.get("code") if isinstance(a, dict) else a if isinstance(a, str) else None)
             if name == "apply_patch":
                 a = parse_args(args)
                 patch = a.get("input") if isinstance(a, dict) else (a if isinstance(a, str) else "")
@@ -364,6 +386,8 @@ class _Parser:
         t.tool = make_tool(call.tool.name if call and call.tool else "unknown", call_id=call_id)
         failed = self.pending_status.pop(call_id or "", None)
         t.tool.is_error = bool(failed) if failed is not None else (exit_code is not None and exit_code != 0)
+        if call and call.tool and call.tool.name in ("exec", "js") and _code_mode_failed(p.get("output")):
+            t.tool.is_error = True
         if call_id:
             self.results[call_id] = t
     def on_event(self, p: Dict[str, Any], ts: Any) -> None:

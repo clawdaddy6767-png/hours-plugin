@@ -4,6 +4,7 @@ import os
 import re
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from ..model import Attachment, Session, Tokens, Turn, parse_ts
+from ._lines import note_lines
 from ._common import (DEFAULT_TOOL_RESULT_CHARS, background_requested, as_uuid, bump, encode_project_dir, iter_jsonl, json_size, make_tool,
                       set_command, set_text)
 SOURCE = "gemini_cli"
@@ -245,6 +246,7 @@ class _Builder:
                 if background_requested(tc.get("args")):
                     call.extra["background"] = True
                 call.char_count = json_size(tc.get("args"))
+                note_lines(call, tc.get("name"), tc.get("args"))
                 call.model = model
                 first = first or call
                 status = str(tc.get("status") or "").lower()

@@ -2,6 +2,7 @@ from __future__ import annotations
 import os
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from ..model import Attachment, Session, Tokens, Turn, parse_ts
+from ._lines import note_lines
 from ._common import (DEFAULT_TOOL_RESULT_CHARS, background_requested, UUID_RE, as_uuid, bump, encode_project_dir, iter_jsonl, json_size,
                       make_tool, set_command, set_text)
 SOURCE = "copilot_cli"
@@ -128,6 +129,7 @@ def parse_copilot_session(path: str, *, keep_text: bool = True,
                 if background_requested(args):
                     c.extra["background"] = True
                 c.char_count = json_size(args)
+                note_lines(c, tr.get("name") or tr.get("toolName"), args)
                 if cid:
                     calls[cid] = c
                 first = first or c
@@ -146,6 +148,7 @@ def parse_copilot_session(path: str, *, keep_text: bool = True,
             c = add("assistant", "tool_call", ts, rec.get("id"))
             c.tool = make_tool(d.get("toolName") or d.get("name"), call_id=cid, args=d.get("arguments"))
             c.char_count = json_size(d.get("arguments"))
+            note_lines(c, d.get("toolName") or d.get("name"), d.get("arguments"))
             if cid:
                 calls[cid] = c
         elif typ == "tool.execution_complete":

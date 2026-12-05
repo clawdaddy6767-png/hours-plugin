@@ -7,6 +7,7 @@ import sys
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from ..model import Attachment, Session, Tokens, Turn, parse_ts
 from . import _common, _sqlite
+from ._lines import note_lines
 from ._common import DEFAULT_TOOL_RESULT_CHARS, as_uuid, bump, encode_project_dir, json_size, make_tool, set_text
 SOURCE = "zed"
 NEVER_READ = ("settings.json", "keymap.json", "conversations", "prompts", "embeddings")
@@ -169,6 +170,7 @@ def parse_zed_thread(thread_id: str, path: Optional[str] = None, *, keep_text: b
                         call = add("assistant", "tool_call")
                         call.tool = make_tool(tu.get("name"), call_id=cid, args=tu.get("input"))
                         call.char_count = json_size(tu.get("input"))
+                        note_lines(call, tu.get("name"), tu.get("input"))
                         if cid:
                             calls[cid] = call
                         first = first or call
@@ -232,6 +234,7 @@ def parse_zed_thread(thread_id: str, path: Optional[str] = None, *, keep_text: b
                     call = add("assistant", "tool_call")
                     call.tool = make_tool(tu.get("name"), call_id=cid, args=args)
                     call.char_count = json_size(args)
+                    note_lines(call, tu.get("name"), args)
                     if cid:
                         calls[cid] = call
             results = a.get("tool_results") if isinstance(a.get("tool_results"), dict) else {}

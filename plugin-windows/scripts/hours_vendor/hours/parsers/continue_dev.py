@@ -4,6 +4,7 @@ import json
 import os
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from ..model import Attachment, Session, Tokens, Turn, parse_ts
+from ._lines import note_lines
 from ._common import (DEFAULT_TOOL_RESULT_CHARS, as_uuid, bump, encode_project_dir, json_size, make_tool, set_command,
                       set_text)
 SOURCE = "continue_dev"
@@ -97,6 +98,7 @@ def parse_continue_session(path: str, *, keep_text: bool = True,
         c = add("assistant", "tool_call")
         c.tool = make_tool(name or "unknown", call_id=cid, args=args)
         c.char_count = json_size(args)
+        note_lines(c, name, args)
         if cid:
             calls[cid] = c
         return c

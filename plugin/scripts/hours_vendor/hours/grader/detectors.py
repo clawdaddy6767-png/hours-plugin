@@ -736,6 +736,7 @@ def activity_metrics(turns: List[Turn], ctx: "_Ctx", calls: List[Turn], humans: 
     out["M34_tools"] = {"skills": sorted(x for x in skills if x), "mcp_servers": sorted(x for x in servers if x),
                         "agent_types": sorted(x for x in agents if x)}
     out["M35_agents"] = agent_launches(turns, ctx, calls, humans, session)
+    out["M36_agent_followups"] = agent_followups(ctx, calls)
     return out
 AGENT_LAUNCH_TOOLS = {"agent", "task", "spawn_agent", "invoke_subagent", "subagent", "delegate", "delegate_task",
                       "new_task", "dispatch_agent", "create_subagent"}
@@ -779,6 +780,10 @@ def agent_launches(turns: List[Turn], ctx: "_Ctx", calls: List[Turn], humans: Li
                     "initiator": init, "background": bool(c.extra.get("background")), "status": ctx.outcome(c),
                     "near_duplicate_brief": dup, **info})
     return out
+def agent_followups(ctx: "_Ctx", calls: List[Turn]) -> List[Dict[str, Any]]:
+    from ..parsers._lines import FOLLOWUP_TOOLS
+    return [{"turn": ctx.rid(c), "tool": (c.tool.name or "").lower(), "status": ctx.outcome(c)}
+            for c in calls if (c.tool.name or "").lower() in FOLLOWUP_TOOLS]
 _UUIDISH_RE = re.compile(r"[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}|[0-9a-f]{16,}", re.I)
 def _tool_name(name: str) -> str:
     s = (name or "").strip()[:64]

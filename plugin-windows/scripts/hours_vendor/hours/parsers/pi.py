@@ -4,6 +4,7 @@ import os
 import re
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 from ..model import Attachment, Session, Tokens, Turn, parse_ts
+from ._lines import note_lines
 from ._common import (DEFAULT_TOOL_RESULT_CHARS, as_uuid, bump, encode_project_dir, iter_jsonl, json_size, make_tool,
                       set_text)
 SOURCE = "pi"
@@ -182,6 +183,7 @@ def _message(rec: Dict[str, Any], msg: Dict[str, Any], add: Any, calls: Dict[str
                 t.tool = make_tool(nm, call_id=str(b.get("id") or "") or None, args=args,
                                    mcp_server=_mcp_name(nm))
                 t.char_count = json_size(args)
+                note_lines(t, nm, args)
                 if t.tool.id:
                     calls[t.tool.id] = t
                 path = args.get("path") if isinstance(args, dict) else None

@@ -5,8 +5,9 @@ import re
 from collections import Counter
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple, Sequence, Union
 from ..model import (Attachment, Session, Tokens, ToolInfo, Turn, categorize_tool, claude_code_limit_key,
-                     edit_lines_added, parse_ts)
+                     parse_ts)
 from . import launched_from as _launched
+from ._lines import tool_lines
 DEFAULT_ROOT = os.path.expanduser("~/.claude/projects")
 DEFAULT_TOOL_RESULT_CHARS = 4000
 _CMD_NAME_RE = re.compile(r"<command-name>(.*?)</command-name>", re.S)
@@ -315,7 +316,7 @@ class _FileParser:
                         turn.text = _truncate(payload, 4000)
                 if name.lower() in ("edit", "multiedit", "write", "notebookedit"):
                     turn.extra["edit_flags"] = _edit_flags(name, inp)
-                    added = edit_lines_added(name, inp)
+                    added = tool_lines(name, inp)
                     if added:
                         turn.extra["lines_added"] = added
                 if isinstance(inp, dict) and inp.get("dangerouslyDisableSandbox"):

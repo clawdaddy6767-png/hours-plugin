@@ -5,6 +5,7 @@ import sys
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from ..model import Attachment, Session, Tokens, Turn, parse_ts
 from . import launched_from as _launched
+from ._lines import note_lines
 from ._common import DEFAULT_TOOL_RESULT_CHARS, bump, make_tool, set_text, stable_uuid, encode_project_dir
 SOURCE = "cline"
 EXTENSION_IDS = {"cline": "saoudrizwan.claude-dev", "roo_code": "rooveterinaryinc.roo-cline"}
@@ -219,6 +220,7 @@ def parse_task(path: str, *, source: str = SOURCE, keep_text: bool = True,
             name = str(obj.get("tool") or "tool")
             args = {"path": obj["path"]} if obj.get("path") else ({"regex": obj["regex"]} if obj.get("regex") else None)
             tool_call(name, ts, args)
+            note_lines(last_call[0], name, obj)
         elif kind == "command":
             tool_call("execute_command", ts, {"command": text}, "shell")
         elif kind in ("command_output", "mcp_server_response", "browser_action_result"):
@@ -353,6 +355,7 @@ def _parse_sdk_session(path: str, *, source: str, keep_text: bool, tool_result_c
                     t = add("assistant", "tool_call", ts)
                     t.tool = make_tool(name, call_id=str(b.get("id") or "") or None, args=args)
                     t.tool.category = _category(name)
+                    note_lines(t, name, b.get("input"))
                     t.char_count = len(json.dumps(b.get("input"))) if b.get("input") is not None else 0
                     calls[str(b.get("id") or "")] = t
                     mark(t)

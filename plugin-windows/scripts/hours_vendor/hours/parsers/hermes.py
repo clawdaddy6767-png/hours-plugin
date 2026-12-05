@@ -5,6 +5,7 @@ from typing import Any, Dict, Iterator, List, Optional
 from ..model import Session, Tokens, Turn, parse_ts
 from . import launched_from as _launched
 from . import _sqlite
+from ._lines import note_lines
 from ._common import DEFAULT_TOOL_RESULT_CHARS, as_uuid, bump, encode_project_dir, json_size, make_tool, parse_args, set_command, set_text
 SOURCE = "hermes"
 OWN_SOURCES = ("cli", "tui", "desktop", "terminal", "local", "acp")
@@ -115,6 +116,7 @@ def _parse_one(conn: Any, sid: str, keep_text: bool, limit: Optional[int], label
                 tc.model = model
                 tc.tool = make_tool(c["name"], call_id=c["id"], args=c["args"])
                 tc.char_count = json_size(c["args"])
+                note_lines(tc, c["name"], c["args"])
                 if c["id"]:
                     pending[c["id"]] = tc
                 first_assistant = first_assistant or tc
