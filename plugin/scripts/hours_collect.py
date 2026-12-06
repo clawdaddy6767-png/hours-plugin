@@ -36,7 +36,7 @@ if VENDOR not in sys.path:
     sys.path.insert(0, VENDOR)
 from hours.grader import health as _health
 from hours.grader import render as _render
-from hours.grader.privacy import Scrubber
+from hours.grader.privacy import Scrubber, clean_title
 from hours.model import compute_signals
 from hours.parsers import antigravity as _agy
 from hours.parsers import codex as _codex
@@ -749,6 +749,10 @@ def parse_candidate(c: Candidate):
     if c.tool in _more.TOOLS:
         return _more.parse(c.tool, c.session_id, c.path, c.ref)
     return parse_session_file(c.path)
+def _session_title(c: Candidate, session: Any) -> Optional[str]:
+    if c.tool != "claude_code":
+        return None
+    return clean_title(getattr(session, "title", None), folder=getattr(session, "project", None))
 def _project_key(c: Candidate, session: Any) -> Optional[str]:
     if c.tool == "claude_code":
         return hashlib.sha256(os.path.basename(os.path.dirname(c.path)).encode()).hexdigest()[:16]
@@ -1018,6 +1022,7 @@ def build_bundle(c: Candidate, state: State, trigger: str,
         "ended_at": _iso(session.ended_at),
         "entrypoint": meta.get("entrypoint") if c.tool == "claude_code" else meta.get("entry_source"),
         "launched_from": meta.get("launched_from"),
+        "title": _session_title(c, session),
         "subagent_sessions": sum(1 for _ in session.iter_sessions()) - 1,
         "dedupe": {"dropped_turns": dropped, "owner_sessions": sorted(owner_sids)},
     }

@@ -421,3 +421,21 @@ def seeded_scrubber(texts) -> Scrubber:
         for m in PLACEHOLDER_NUM_RE.finditer(t or ""):
             sc.counts[m.group(1)] = max(sc.counts.get(m.group(1), 0), int(m.group(2)))
     return sc
+TITLE_MAX = 120
+_TITLE_CTRL = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]+")
+_TITLE_PATH = re.compile(r"^(?:~|\.{1,2})?[/\\]|^[A-Za-z]:[/\\]|^\S*[/\\]\S*$")
+def clean_title(text: object, *, folder: Optional[str] = None) -> Optional[str]:
+    if not isinstance(text, str):
+        return None
+    t = " ".join(_TITLE_CTRL.sub(" ", text).split())
+    if not t or _TITLE_PATH.match(t):
+        return None
+    if folder and t.casefold() == str(folder).strip().casefold():
+        return None
+    t = Scrubber().scrub(t) or ""
+    t = " ".join(t.split())
+    if not t or not re.sub(r"<[A-Z_]+_?\d*>|\W", "", t):
+        return None
+    if len(t) > TITLE_MAX:
+        t = t[:TITLE_MAX - 1].rstrip() + "\u2026"
+    return t
