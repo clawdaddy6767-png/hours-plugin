@@ -1,5 +1,5 @@
 {
-  "description": "Hours: hand transcript collection to a detached background process at session start and end, and report each turn's live fingerprint (hashes only).",
+  "description": "Hours AI: hand transcript collection to a detached background process at session start and end, and report each turn's live fingerprint (hashes only).",
   "hooks": {
     "SessionStart": [
       {

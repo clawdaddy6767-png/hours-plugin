@@ -279,7 +279,7 @@ class CopilotSpec(Spec):
         if existed and data == want:
             return "same"
         if existed and data and not self._mine(data):
-            raise Unreadable("a file of the same name that Hours did not write")
+            raise Unreadable("a file of the same name that Hours AI did not write")
         write_json(self.path(), want, existed=False)
         return "updated" if existed and data else "added"
     def remove(self) -> bool:
@@ -385,11 +385,11 @@ def add_all(scripts: str, out=None) -> int:
     try:
         launcher = install_collector(scripts)
     except Exception as e:
-        print("Hours: could not copy the collector to %s (%s), so no tool hooks were added"
+        print("Hours AI: could not copy the collector to %s (%s), so no tool hooks were added"
               % (_show(collector_base()), type(e).__name__), file=out)
         return 0
     if not _SAFE_PATH_RE.match(launcher):
-        print("Hours: your home folder's name has characters a hook command cannot carry, so no tool hooks were "
+        print("Hours AI: your home folder's name has characters a hook command cannot carry, so no tool hooks were "
               "added", file=out)
         return 0
     done = 0
@@ -397,16 +397,16 @@ def add_all(scripts: str, out=None) -> int:
         try:
             result = s.add(launcher)
         except Unreadable as e:
-            print("Hours: %s hooks not added (%s: %s)" % (s.label, _show(s.path()), e), file=out)
+            print("Hours AI: %s hooks not added (%s: %s)" % (s.label, _show(s.path()), e), file=out)
             continue
         except Exception as e:
-            print("Hours: %s hooks not added (%s)" % (s.label, type(e).__name__), file=out)
+            print("Hours AI: %s hooks not added (%s)" % (s.label, type(e).__name__), file=out)
             continue
         done += 1
         if result == "same":
-            print("Hours: %s hooks already set" % s.label, file=out)
+            print("Hours AI: %s hooks already set" % s.label, file=out)
         else:
-            print("Hours: %s hooks %s%s" % (s.label, "added" if result == "added" else "updated", s.note), file=out)
+            print("Hours AI: %s hooks %s%s" % (s.label, "added" if result == "added" else "updated", s.note), file=out)
     if done:
         print("To stop sending from these tools: %s %s --uninstall"
               % (PYTHON, _show(os.path.join(collector_base(), "current", "scripts", "hours_collect.py"))), file=out)
@@ -418,11 +418,11 @@ def remove_all(out=None) -> int:
         try:
             if s.remove():
                 removed += 1
-                print("Hours: %s hooks removed" % s.label, file=out)
+                print("Hours AI: %s hooks removed" % s.label, file=out)
         except Unreadable as e:
-            print("Hours: %s hooks not checked (%s: %s)" % (s.label, _show(s.path()), e), file=out)
+            print("Hours AI: %s hooks not checked (%s: %s)" % (s.label, _show(s.path()), e), file=out)
         except Exception as e:
-            print("Hours: %s hooks not removed (%s)" % (s.label, type(e).__name__), file=out)
+            print("Hours AI: %s hooks not removed (%s)" % (s.label, type(e).__name__), file=out)
     if not removed:
-        print("Hours: no tool hooks to remove", file=out)
+        print("Hours AI: no tool hooks to remove", file=out)
     return 0

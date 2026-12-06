@@ -1,27 +1,27 @@
 {
   "name": "hours",
-  "version": "0.9.19",
-  "description": "Connects Claude Code to your Hours account. It also finds Codex, Gemini CLI, Antigravity and Copilot CLI sessions on this computer. It removes passwords and keys on this computer before anything is sent: once when the Hours install line runs, then at each Claude Code session start and end.",
+  "version": "0.9.20",
+  "description": "Connects Claude Code to your Hours AI account. It also finds Codex, Gemini CLI, Antigravity and Copilot CLI sessions on this computer. It removes passwords and keys on this computer before anything is sent: once when the Hours AI install line runs, then at each Claude Code session start and end.",
   "author": {
-    "name": "Hours"
+    "name": "Hours AI"
   },
   "userConfig": {
     "endpoint": {
       "type": "string",
-      "title": "Hours site",
-      "description": "Set by the Hours install line. It must match the site this computer is paired with, or nothing is sent.",
+      "title": "Hours AI site",
+      "description": "Set by the Hours AI install line. It must match the site this computer is paired with, or nothing is sent.",
       "default": ""
     },
     "pair_code": {
       "type": "string",
       "title": "Pairing code",
-      "description": "Set by the Hours install line. Works once.",
+      "description": "Set by the Hours AI install line. Works once.",
       "default": ""
     },
     "clock_start": {
       "type": "string",
       "title": "Install time",
-      "description": "Set by the Hours install line: when it was run (Unix seconds), for the time-to-score measure.",
+      "description": "Set by the Hours AI install line: when it was run (Unix seconds), for the time-to-score measure.",
       "default": ""
     }
   }

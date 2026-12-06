@@ -1,21 +1,21 @@
 {
   "name": "hours",
-  "description": "Hours for Claude Code.",
+  "description": "Hours AI for Claude Code.",
   "owner": {
-    "name": "Hours"
+    "name": "Hours AI"
   },
   "plugins": [
     {
       "name": "hours",
       "source": "./plugin",
-      "description": "Connects Claude Code to your Hours account and sends your AI coding sessions, with passwords and keys removed first.",
-      "version": "0.9.19"
+      "description": "Connects Claude Code to your Hours AI account and sends your AI coding sessions, with passwords and keys removed first.",
+      "version": "0.9.20"
     },
     {
       "name": "hours-windows",
       "source": "./plugin-windows",
-      "description": "Connects Claude Code to your Hours account and sends your AI coding sessions, with passwords and keys removed first. For Windows.",
-      "version": "0.9.19"
+      "description": "Connects Claude Code to your Hours AI account and sends your AI coding sessions, with passwords and keys removed first. For Windows.",
+      "version": "0.9.20"
     }
   ]
 }

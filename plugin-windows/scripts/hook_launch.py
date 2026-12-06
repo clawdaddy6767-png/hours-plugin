@@ -40,7 +40,7 @@ def update_message(data_dir=None, manifest=None):
         return None
     if not re.match(r"^[a-z0-9 @&;._-]{1,120}$", cmd):
         return None
-    return "Hours plugin %s is out (you have %s). Update: %s" % (latest, have, cmd)
+    return "Hours AI plugin %s is out (you have %s). Update: %s" % (latest, have, cmd)
 def main(argv):
     tool = "claude_code"
     if len(argv) >= 2 and argv[0] == "--tool":

@@ -1,6 +1,6 @@
-# Hours plugin
+# Hours AI plugin
 
-Hours scores how skillfully you use AI assistants and shows you how to get better. The plugin installs into
+Hours AI scores how skillfully you use AI assistants and shows you how to get better. The plugin installs into
 Claude Code, but it reads every supported AI tool on your computer, not only Claude Code.
 
 ## Tools it reads
@@ -8,14 +8,14 @@ Claude Code, but it reads every supported AI tool on your computer, not only Cla
 Claude Code, Claude Cowork, Codex, Gemini CLI, Antigravity, Copilot CLI, Cursor, OpenCode, Pi, Hermes, OpenClaw,
 NanoClaw, Aider, Cline, Roo Code, Continue, Goose, Qwen Code and Zed.
 
-Chat apps (claude.ai, ChatGPT, Gemini and Microsoft Copilot) are added on the Hours site by uploading their data
+Chat apps (claude.ai, ChatGPT, Gemini and Microsoft Copilot) are added on the Hours AI site by uploading their data
 export.
 
 ## Install
 
-On the Hours site (https://hours-web.onrender.com), tick the box on the start page and click "Get my score". The page
+On the Hours AI site (https://hours-web.onrender.com), tick the box on the start page and click "Get my score". The page
 gives you one line. Paste it into a terminal and press Enter. It adds this plugin to Claude Code
-(`claude plugin marketplace add clawdaddy6767-png/hours-plugin`), installs it and connects this computer to your Hours
+(`claude plugin marketplace add clawdaddy6767-png/hours-plugin`), installs it and connects this computer to your Hours AI
 account. On a computer without Claude Code, the same line runs the collector directly.
 
 On Windows the page gives a PowerShell line instead. It installs `hours-windows`, the same plugin with Windows

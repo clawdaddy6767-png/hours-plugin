@@ -1,5 +1,5 @@
 {
-  "description": "Hours (Windows): hand transcript collection to a detached background process at session start and end, and report each turn's live fingerprint (hashes only). The Hours Windows line puts the Python these hooks run in the plugin's data folder.",
+  "description": "Hours AI (Windows): hand transcript collection to a detached background process at session start and end, and report each turn's live fingerprint (hashes only). The Hours AI Windows line puts the Python these hooks run in the plugin's data folder.",
   "hooks": {
     "SessionStart": [
       {
