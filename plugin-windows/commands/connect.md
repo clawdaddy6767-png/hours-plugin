@@ -1,5 +1,5 @@
 ---
-description: Connect this computer to your Hours AI account and send your AI coding sessions (passwords and keys removed first) (for a computer that already has the plugin)
+description: Connect this computer to your Hours AI account and send your AI coding sessions (passwords, keys, ID numbers, bank and card numbers, health records and images removed first) (for a computer that already has the plugin)
 argument-hint: <site-address> <pairing-code> [repair]
 disable-model-invocation: true
 ---
@@ -23,7 +23,7 @@ Follow these steps exactly. Do not run any other command, and do not read, open 
    "${CLAUDE_PLUGIN_DATA}/python/python.exe" -I -B "${CLAUDE_PLUGIN_ROOT}/scripts/hours_collect.py" --data-dir "${CLAUDE_PLUGIN_DATA}" --pair '<PAIRING CODE>' --endpoint '<SITE ADDRESS>' --yes --detach
    ```
 
-   It wakes the site, redeems the code and counts the sessions on this computer (Claude Code, Codex, Gemini CLI, Antigravity and Copilot CLI). Then it removes passwords and keys on this computer and sends them, in a background process, so the command returns at once.
+   It wakes the site, redeems the code and counts the sessions on this computer (Claude Code, Codex, Gemini CLI, Antigravity and Copilot CLI). Then it removes passwords, keys, ID numbers, bank and card numbers, health records and images on this computer and sends them, in a background process, so the command returns at once.
 
    If the command says the file `python.exe` is not found, stop and tell the user: "Hours AI needs its own Python on this computer. Paste the Windows line from the Hours AI page into PowerShell once." Run nothing else.
 

@@ -1,7 +1,7 @@
 {
   "name": "hours",
-  "version": "0.9.20",
-  "description": "Connects Claude Code to your Hours AI account. It also finds Codex, Gemini CLI, Antigravity and Copilot CLI sessions on this computer. It removes passwords and keys on this computer before anything is sent: once when the Hours AI install line runs, then at each Claude Code session start and end.",
+  "version": "0.9.21",
+  "description": "Connects Claude Code to your Hours AI account. It also finds Codex, Gemini CLI, Antigravity and Copilot CLI sessions on this computer. It removes passwords, keys, ID numbers, bank and card numbers, health records and images on this computer before anything is sent: once when the Hours AI install line runs, then at each Claude Code session start and end.",
   "author": {
     "name": "Hours AI"
   },
