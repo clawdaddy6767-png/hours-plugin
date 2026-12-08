@@ -971,21 +971,25 @@ def build_bundle(c: Candidate, state: State, trigger: str,
     dropped, owner_sids, claim = 0, set(), []
     if c.tool == "claude_code":
         session_id = c.session_id
-        all_keys = sorted({k for t in session.turns for k in _turn_keys(t)})
+        parts = list(session.iter_sessions())
+        all_keys = sorted({k for p in parts for t in p.turns for k in _turn_keys(t)})
         owners = state.owners(all_keys)
         if info is not None:
             info["all_keys"] = all_keys
             info["foreign"] = _foreign(owners, all_keys, session_id)
-        kept = []
-        for t in session.turns:
-            foreign = [owners[k] for k in _turn_keys(t) if k in owners and owners[k] != session_id]
-            if foreign:
-                dropped += 1
-                owner_sids.update(foreign)
-            else:
-                kept.append(t)
-        session.turns = kept
-        claim = sorted({k for t in kept for k in _turn_keys(t)})
+        kept_all: List[Any] = []
+        for p in parts:
+            kept = []
+            for t in p.turns:
+                foreign = [owners[k] for k in _turn_keys(t) if k in owners and owners[k] != session_id]
+                if foreign:
+                    dropped += 1
+                    owner_sids.update(foreign)
+                else:
+                    kept.append(t)
+            p.turns = kept
+            kept_all.extend(kept)
+        claim = sorted({k for t in kept_all for k in _turn_keys(t)})
     else:
         session_id = session.id
     t0 = time.perf_counter()
