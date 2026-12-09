@@ -11,6 +11,7 @@ import logging.handlers
 import os
 import platform
 import re
+import secrets
 import shutil
 import socket
 import sqlite3
@@ -2165,9 +2166,50 @@ def _hardware_id() -> str:
 def machine_id() -> str:
     if not _MACHINE_ID:
         hw = _hardware_id() or ("host:" + socket.gethostname())
-        _MACHINE_ID.append(hashlib.sha256(("hours-machine/1\n%s\n%s" % (hw, os.path.expanduser("~")))
-                                          .encode("utf-8", "replace")).hexdigest())
+        secret = _machine_secret()
+        if secret:
+            raw = "hours-machine/2\n%s\n%s\n%s" % (hw, os.path.expanduser("~"), secret)
+        else:
+            raw = "hours-machine/1\n%s\n%s" % (hw, os.path.expanduser("~"))
+        _MACHINE_ID.append(hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest())
     return _MACHINE_ID[0]
+SECRET_RE = re.compile(r"^[0-9a-f]{64}$")
+def machine_secret_path() -> str:
+    return os.path.join(os.path.expanduser("~"), ".hours", "machine_secret")
+def _machine_secret() -> str:
+    path = machine_secret_path()
+    for attempt in range(4):
+        try:
+            with open(path, "r") as fh:
+                v = fh.read().strip()
+            if SECRET_RE.match(v):
+                return v
+            if not v and attempt < 3:
+                time.sleep(0.05)
+                continue
+            return ""
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return ""
+        try:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_BINARY, 0o600)
+        except FileExistsError:
+            continue
+        except OSError:
+            return ""
+        v = secrets.token_hex(32)
+        try:
+            os.write(fd, (v + "\n").encode())
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return v
+    return ""
 def local_record_id(category: str) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, "hours-local/%s/%s" % (category, _machine_key())))
 def _desktop_bases() -> List[str]:
