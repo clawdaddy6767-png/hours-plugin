@@ -3006,35 +3006,34 @@ def found_lines(found: Dict[str, Any]) -> List[str]:
         r = found["by_tool"].get(tool)
         if not r:
             continue
-        lines.append("Found %d %s session%s from %s to %s (Pacific Time), %s on disk."
-                     % (r["sessions"], TOOL_LABELS[tool], "" if r["sessions"] == 1 else "s", r["first_date_pt"],
+        lines.append("%s: %d session%s, %s to %s, %s."
+                     % (TOOL_LABELS[tool], r["sessions"], "" if r["sessions"] == 1 else "s", r["first_date_pt"],
                         r["last_date_pt"], human_bytes(r["raw_bytes"])))
     n = found.get("codex_compressed_skipped") or 0
     if n:
-        lines.append("%d older Codex session%s %s compressed, and this computer's Python cannot open %s, so %s "
-                     "skipped." % (n, "" if n == 1 else "s", "is" if n == 1 else "are", "it" if n == 1 else "them",
-                                   "it is" if n == 1 else "they are"))
+        lines.append("%d older Codex session%s skipped: this computer's Python cannot open %s."
+                     % (n, "" if n == 1 else "s", "it" if n == 1 else "them"))
     return lines
 OWNED_ELSEWHERE = "This computer is already connected to another account. Sign in to that account to disconnect it first."
+_PAIR_FOUND: Dict[str, Any] = {}
 def cmd_pair(ddir: str, args: argparse.Namespace, started_at: Optional[str] = None, from_line: bool = False) -> int:
     started_at = started_at or _iso(_dt.datetime.now(_dt.timezone.utc))
     code = (args.pair or "").strip()
     site_arg = (args.endpoint or endpoint() or "").strip()
     site = normalize_site(site_arg)
     if not CODE_RE.match(code):
-        _say(["Hours AI: that pairing code does not look right. Copy the whole line from the Hours AI start page."],
+        _say(["Hours AI: that code is not valid. Copy the whole line from the Hours AI page."],
              {"paired": False, "error": "bad_code"})
         return 2
     if not site:
-        _say(["Hours AI: that site address is not allowed. It must start with https:// (or http://localhost for "
-              "testing) and have no path. Copy the whole line from the Hours AI start page."],
+        _say(["Hours AI: that site address is not allowed. Copy the whole line from the Hours AI page."],
              {"paired": False, "error": "bad_site"})
         return 2
     prev = load_device(ddir)
     repair = bool(getattr(args, "repair", False))
     if prev and not prev.get("revoked_at") and not repair and not from_line and not same_site(prev.get("origin"), site):
         who = _clean_label(prev.get("account_label"))
-        _say(["Hours AI: this computer is already connected to %s at %s. Nothing was changed." % (who, prev.get("origin"))],
+        _say(["Hours AI: this computer is already connected to another account (%s). Nothing changed." % prev.get("origin")],
              {"paired": False, "error": "already_paired", "account_label": who, "site": prev.get("origin")})
         return 6
     deadline = time.time() + wake_seconds()
@@ -3049,8 +3048,8 @@ def cmd_pair(ddir: str, args: argparse.Namespace, started_at: Optional[str] = No
                 break
             time.sleep(min(3.0, max(0.05, retry_base_seconds())))
     if not awake:
-        _say(["Hours AI: the site at %s did not answer for %d seconds. Check your connection and run the same line "
-              "again." % (site, int(wake_seconds()))], {"paired": False, "error": "site_unreachable"})
+        _say(["Hours AI: no answer from %s after %d seconds. Check your internet, then paste the same line again."
+              % (site, int(wake_seconds()))], {"paired": False, "error": "site_unreachable"})
         return 3
     fields: Dict[str, Any] = {"code": code, "plugin_version": plugin_version(), "os": os_label(),
                               "started_at": started_at, "machine_id": machine_id()}
@@ -3067,7 +3066,7 @@ def cmd_pair(ddir: str, args: argparse.Namespace, started_at: Optional[str] = No
                 raise
             if prev and not prev.get("revoked_at"):
                 who = _clean_label(prev.get("account_label"))
-                _say(["Hours AI: this computer is already connected to %s at %s. Nothing was changed." % (who, site)],
+                _say(["Hours AI: this computer is already connected to another account (%s). Nothing changed." % site],
                      {"paired": False, "error": "already_paired", "account_label": who, "site": site})
                 return 6
             fields.pop("previous_token", None)
@@ -3079,16 +3078,15 @@ def cmd_pair(ddir: str, args: argparse.Namespace, started_at: Optional[str] = No
             log.info("pairing refused: this computer is connected to another signed-up account; nothing changed")
             _say([OWNED_ELSEWHERE], {"paired": False, "error": "paired_elsewhere", "site": site})
             return 6
-        msg = {429: "Too many tries. Wait a few minutes, then get a new code on the Hours AI start page.",
-               403: "The site needs you to accept its notice first. Open %s/start in your browser." % site}.get(
-            e.status, "The code was not accepted. Codes work once. Get a new code at "
-                      "%s/start and paste the new line." % site)
+        msg = {429: "too many tries. Wait a few minutes, then get a new line on the Hours AI page.",
+               403: "accept the notice first. Open %s/start in your browser." % site}.get(
+            e.status, "code used or expired. Get a new line at %s/start." % site)
         if 300 <= e.status < 400:
-            msg = "The site answered with a redirect, which Hours AI refuses. Check the address on the start page."
+            msg = "the site sent us somewhere else. Not connected. Copy a new line from %s/start." % site
         _say(["Hours AI: " + msg], {"paired": False, "error": "http_%d" % e.status})
         return 4
     except Exception as e:
-        _say(["Hours AI: pairing failed (%s). Run the same line again." % type(e).__name__],
+        _say(["Hours AI: could not connect (%s). Paste the same line again." % type(e).__name__],
              {"paired": False, "error": type(e).__name__})
         return 4
     reply = reply if isinstance(reply, dict) else {}
@@ -3107,8 +3105,7 @@ def cmd_pair(ddir: str, args: argparse.Namespace, started_at: Optional[str] = No
         problems.append("batch_url")
     if problems:
         log.error("pair reply refused: %s", ",".join(problems))
-        _say(["Hours AI: the site's reply was not usable (%s), so nothing was saved and nothing will be sent."
-              % ", ".join(problems)], {"paired": False, "error": "bad_reply", "fields": problems})
+        _say(["Hours AI: the site's answer was not usable. Nothing saved, nothing sent. Paste the same line again."], {"paired": False, "error": "bad_reply", "fields": problems})
         return 5
     label = _clean_label(reply.get("account_label"))
     now = _iso(_dt.datetime.now(_dt.timezone.utc))
@@ -3137,17 +3134,19 @@ def cmd_pair(ddir: str, args: argparse.Namespace, started_at: Optional[str] = No
     except OSError:
         log.warning("could not record the shared data folder; other tools' plugins pair on their own")
     found = count_found(ddir, everything=from_line)
-    lines = ["Hours AI: connected to %s as %s." % (site, label)]
+    _PAIR_FOUND.clear()
+    _PAIR_FOUND.update(found)
     if found["sessions_found"]:
+        lines = ["Hours AI: connected to %s." % site]
         lines.extend(found_lines(found))
         if not from_line:
             lines.append("Nothing has been sent yet. Passwords and keys are removed on this "
                          "computer first.")
     else:
+        lines = ["Hours AI: connected to %s, but no sessions found." % site]
         lines.extend(found_lines(found))
-        lines.append("Found no Claude Code, Codex, Gemini CLI, Antigravity or Copilot CLI sessions on this "
-                     "computer. Some tools delete old sessions after 30 days, so new sessions will be sent as you "
-                     "work.")
+        lines.append("Looked for: Claude Code, Codex, Gemini CLI, Antigravity, Copilot CLI. New sessions are sent "
+                     "as you work. No score until then.")
     lines.append("Manage your devices at %s/devices" % site)
     _say(lines, {"paired": True, "site": site, "account_label": label, "started_at": started_at, **found})
     return 0
@@ -3266,9 +3265,30 @@ def line_data_dir(here: Optional[str] = None, sep: str = os.sep) -> str:
         return sep.join(parts[:-5] + ["data", re.sub(r"[^A-Za-z0-9_-]", "-", parts[-3] + "@" + parts[-4])])
     cfg = os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
     return os.path.join(cfg, "plugins", "data", re.sub(r"[^A-Za-z0-9_-]", "-", PLUGIN_ID))
-def spawn_pass(ddir: str) -> None:
-    popen_detached([background_python(), "-I", "-B", os.path.join(HERE, "hours_collect.py"),
-                    "--data-dir", ddir, "--line-pass"])
+def spawn_pass(ddir: str, tty: Optional[str] = None) -> None:
+    cmd = [background_python(), "-I", "-B", os.path.join(HERE, "hours_collect.py"), "--data-dir", ddir, "--line-pass"]
+    if tty:
+        cmd += ["--line-tty", tty]
+    popen_detached(cmd)
+def line_tty() -> Optional[str]:
+    try:
+        if WINDOWS or not sys.stdout.isatty():
+            return None
+        path = os.ttyname(sys.stdout.fileno())
+    except (OSError, ValueError, AttributeError):
+        return None
+    return path if path.startswith("/dev/") else None
+def tell_tty(path: Optional[str], lines: List[str]) -> None:
+    if not path or not lines or not path.startswith("/dev/") or WINDOWS:
+        return
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            os.write(fd, ("\r\n" + "\r\n".join(lines) + "\r\n").encode("utf-8", "replace"))
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
 def cmd_line(args: argparse.Namespace) -> int:
     vals = [str(v) for v in (args.line or [])]
     repair = bool(vals) and vals[-1].strip().lower() == "repair"
@@ -3276,7 +3296,7 @@ def cmd_line(args: argparse.Namespace) -> int:
         vals = vals[:-1]
     _PLAIN[0] = True
     if len(vals) not in (2, 3):
-        _say(["Hours AI: that line does not look right. Copy the whole line from the Hours AI page and paste it again."],
+        _say(["Hours AI: that line is incomplete. Copy the whole line from the Hours AI page."],
              {"paired": False, "error": "bad_line"})
         return 2
     site, code = vals[0], vals[1]
@@ -3308,17 +3328,20 @@ def cmd_line(args: argparse.Namespace) -> int:
     finally:
         release_lock(lock)
     log.info("paired from the install line; the first pass runs in the background")
-    spawn_pass(ddir)
-    print("Hours AI: removing passwords and keys, then sending, in the background. Watch your browser for your score. You can close "
-          "this window.")
+    if not _PAIR_FOUND.get("sessions_found"):
+        log.info("paired from the install line; no sessions found, no first pass")
+    else:
+        spawn_pass(ddir, line_tty())
+        print("Hours AI: removing passwords and keys, then sending, in the background. A problem shows here and on the "
+              "Hours AI page.")
     if args.tool == "claude_code":
         print(STOP_HINT)
     try:
         tool_hooks().add_all(HERE)
     except Exception:
         log_exc("tool hooks")
-    print("Your files keep uploading in the background.")
-    print("Connected. Go back to %s to see your score." % (normalize_site(site) or site))
+    if _PAIR_FOUND.get("sessions_found"):
+        print("Go back to %s." % (normalize_site(site) or site))
     return 0
 def confirm_device(ddir: str) -> Optional[Dict[str, Any]]:
     dev = load_device(ddir)
@@ -3367,6 +3390,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                     help="what the Hours AI install line runs: SITE CODE [CLOCK] [repair]; pairs, then sends in the "
                          "background")
     ap.add_argument("--line-pass", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--line-tty", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--full-capture-worker", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--detach", action="store_true",
                     help="with --pair --yes or --confirm: send in a background process and return at once")
@@ -3384,44 +3408,62 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return ap.parse_args(argv)
 def _plural(n: int, one: str, many: str) -> str:
     return one if n == 1 else many
-def _report(summary: Dict[str, Any], site: Optional[str]) -> List[str]:
+STOP_TEXT_SERVER = "Unsent sessions stay on this computer and are sent next time."
+def _stop_line(why: str) -> str:
+    if not why or why == "cancelled":
+        return ""
+    if why == "token_refused":
+        return "Hours AI: the site no longer accepts this computer. Nothing was sent. Get a new line at the Hours AI page."
+    if why in ("redirect_refused", "origin_mismatch"):
+        return "Hours AI: stopped. The site answered from an unexpected address. Nothing sent."
+    if why == "http_429":
+        return "Hours AI: the site is busy. %s" % STOP_TEXT_SERVER
+    if why.startswith("http_"):
+        return "Hours AI: the site had a problem (%s). %s" % (why, STOP_TEXT_SERVER)
+    return "Hours AI: lost the connection. %s" % STOP_TEXT_SERVER
+def _report(summary: Dict[str, Any], site: Optional[str], problems_only: bool = False) -> List[str]:
     lines = []
     sent = int(summary.get("delivered") or 0)
-    if summary.get("batch_error"):
-        lines.append("Hours AI: the site could not start an upload (%s). Passwords and keys are removed and your sessions are kept on this "
-                     "computer; they are sent when your next coding session starts or ends." % summary["batch_error"])
+    be = str(summary.get("batch_error") or "")
+    if be == "http_401":
+        lines.append(_stop_line("token_refused"))
+    elif be.startswith("http_"):
+        lines.append("Hours AI: the site could not start the upload (%s). Your sessions stay on this computer and are "
+                     "sent at your next coding session." % be)
+    elif be:
+        lines.append("Hours AI: lost the connection. %s" % STOP_TEXT_SERVER)
     elif not summary.get("sessions_total"):
-        lines.append("Hours AI: nothing new to send.")
+        if not problems_only:
+            lines.append("Hours AI: nothing new to send.")
     else:
         if sent:
-            lines.append("Hours AI: sent %d session%s (passwords and keys removed; %s on disk, sent as %s)."
-                         % (sent, _plural(sent, "", "s"), human_bytes(summary.get("raw_bytes_total") or 0),
-                            human_bytes(summary.get("bundle_bytes_sent") or 0)))
-        else:
-            lines.append("Hours AI: no sessions were added this time.")
+            if not problems_only:
+                lines.append("Hours AI: sent %d session%s. Your score is on the Hours AI page." % (sent, _plural(sent, "", "s")))
+        elif not problems_only:
+            lines.append("Hours AI: no sessions added.")
         failed = int(summary.get("failed") or 0)
         if failed:
-            lines.append("%d %s could not be sent yet; %s kept on this computer and retried when your next coding "
-                         "session starts or ends." % (failed, _plural(failed, "session", "sessions"),
-                                                      _plural(failed, "it is", "they are")))
+            lines.append("%d %s not sent yet. Retried at your next coding session."
+                         % (failed, _plural(failed, "session", "sessions")))
         refused = int(summary.get("not_accepted") or 0)
         if refused:
-            what = "this session" if refused == 1 else "%d of these sessions" % refused
-            lines.append("Unfortunately we can't accept %s. If you think this is a mistake, ask for help%s."
-                         % (what, (": %s/help" % site) if site else " on the Hours AI site"))
+            lines.append("%d %s refused.%s" % (refused, _plural(refused, "session", "sessions"),
+                                              (" Ask for help: %s/help" % site) if site else ""))
         demo = int(summary.get("demo_only") or 0)
         if demo > 0:
             lines.append("%d %s not sent. This test site accepts only its own demo transcripts, so sessions from "
                          "your real work are refused here." % (demo, _plural(demo, "session was", "sessions were")))
         other = int(summary.get("rejected") or 0) - refused - demo
         if other > 0:
-            lines.append("%d %s refused by the site and not sent."
-                         % (other, _plural(other, "session was", "sessions were")))
-        if sent:
-            lines.append("Your score is being prepared. Follow it on the Hours AI page in your browser.")
+            lines.append("%d %s refused and not sent." % (other, _plural(other, "session", "sessions")))
+    stop = _stop_line(str(summary.get("stopped") or ""))
+    if stop and stop not in lines:
+        lines.append(stop)
+    if problems_only:
+        return [ln for ln in lines if ln]
     if site:
         lines.append("Manage your devices at %s/devices" % site)
-    return lines
+    return [ln for ln in lines if ln]
 PASS_FILE = "pass_started"
 COALESCE_HOOKS = ("SessionStart", "Stop")
 RUN_MARK = "run_unfinished.json"
@@ -3561,19 +3603,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     talk = False
     if args.confirm:
         if not confirm_device(ddir):
-            _say(["Hours AI: this computer is not paired. Run the line from the Hours AI start page."],
+            _say(["Hours AI: not connected. Paste the line from the Hours AI page."],
                  {"error": "not_paired"})
             return 2
         args.once = True
         talk = not args.line_pass
         if args.detach:
             spawn_pass(ddir)
-            print("Hours AI: removing passwords and keys, then sending, in the background. Watch your browser for your score.")
+            print("Hours AI: removing passwords and keys, then sending, in the background.")
             return 0
     mode, server, reason = decide_mode(ddir, args)
     if mode is None:
         log.info("%s (%s)", reason, args.hook or "manual")
         if args.once:
+            print("Hours AI: this computer is not connected (%s). Paste the line from the Hours AI page." % reason)
             print(json.dumps({"error": reason}))
         return 0
     if args.hook:
@@ -3607,6 +3650,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if talk:
             for line in _report(summary, server.origin if server else None):
                 print(line)
+        elif args.line_pass and args.line_tty:
+            tell_tty(args.line_tty, _report(summary, server.origin if server else None, problems_only=True))
         if args.once:
             print(json.dumps(summary, sort_keys=True))
     finally:

@@ -73,6 +73,8 @@ def _snippet_lines(text: Any) -> int:
 def tool_lines(name: Any, args: Any) -> int:
     nm = canonical(name)
     a = _args(args)
+    if nm in ("apply_patch", "applypatch", "patch") and isinstance(a, str):
+        return patch_lines_added(a)
     if nm not in EDIT_NAMES or not isinstance(a, dict):
         return 0
     if nm == "notebookedit":

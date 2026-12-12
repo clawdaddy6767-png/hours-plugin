@@ -31,4 +31,4 @@ Follow these steps exactly. Do not run any other command, and do not read, open 
 
    If the last JSON line has `"error": "paired_elsewhere"`, this computer is connected to another Hours AI account. Show the user only the plain-text line it printed and stop. Do not run anything again, and never add `--repair`: only that other account can disconnect this computer.
 
-4. Show the user the plain-text lines the command printed (not the JSON lines). If it failed, show its message and stop. Otherwise tell the user their score appears on the Hours AI page in their browser, and that new sessions are sent each time a Claude Code session starts or ends.
+4. Show the user the plain-text lines the command printed (not the JSON lines). If it failed, show its message and stop. If the lines say no sessions were found, say that and stop: nothing was sent and there is no score yet. Otherwise tell the user to go back to the Hours AI page in their browser, and that new sessions are sent each time a Claude Code session starts or ends.
