@@ -5,7 +5,7 @@ import os
 import re
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from hours.model import Session, Turn
+from hours.model import Session, Turn, normalize_model
 from .privacy import cut_head
 VERIFY_RE = re.compile(r"\b(pytest|npm (run )?test|yarn test|pnpm test|go test|cargo test|jest|vitest|make test|"
                        r"tsc\b|eslint|ruff|mypy|npm run build|playwright|unittest|tox|mocha|rspec|phpunit|"
@@ -646,7 +646,25 @@ def compute(turns: List[Turn], id_of: Dict[str, str], session: Session,
             m["session_opener"] = cut_head(scrub(first.text or "") or "", 1200)
     m["session_ends_here"] = is_session_end
     m.update(activity_metrics(turns, ctx, calls, humans, session))
+    chat = chat_metrics(turns, session, is_session_start)
+    if chat is not None:
+        m["CH_chat"] = chat
     return m
+CHAT_SURFACES = ("claude_ai", "chatgpt", "grok", "gemini_app", "copilot_consumer")
+def chat_metrics(turns: List[Turn], session: Session, is_session_start: bool) -> Optional[Dict[str, Any]]:
+    if session.source not in CHAT_SURFACES:
+        return None
+    models: Dict[str, int] = {}
+    for t in turns:
+        if t.role == "assistant" and t.kind == "response" and t.model:
+            k = normalize_model(t.model) or t.model
+            models[k] = models.get(k, 0) + 1
+    out: Dict[str, Any] = {"models": models}
+    if is_session_start:
+        meta = session.metadata or {}
+        out["edits"] = int(meta.get("edit_branch_points") or 0)
+        out["regenerations"] = int(meta.get("regenerate_branch_points") or 0)
+    return out
 def _background_kind(t: Turn) -> Optional[str]:
     if not t.tool:
         return None
