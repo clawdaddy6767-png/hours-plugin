@@ -495,7 +495,7 @@ def discover(since_days: Optional[float] = None) -> Dict[str, Candidate]:
             except OSError:
                 continue
             for n in names:
-                if not n.endswith(".jsonl"):
+                if not n.endswith(".jsonl") or not _UUID_RE.match(n[:-6]):
                     continue
                 path = os.path.join(pdir, n)
                 try:
@@ -1252,12 +1252,13 @@ def replace_file(tmp: str, path: str) -> None:
             time.sleep(0.1 * (i + 1))
 class HttpStatus(Exception):
     def __init__(self, status: int, code: Optional[str] = None, retry_after: Optional[float] = None,
-                 account_label: Optional[str] = None) -> None:
+                 account_label: Optional[str] = None, gate: Optional[str] = None) -> None:
         super().__init__("HTTP %d" % status)
         self.status = status
         self.code = code
         self.retry_after = retry_after
         self.account_label = account_label
+        self.gate = gate
 class TokenOriginError(Exception):
     pass
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -1273,7 +1274,7 @@ def http_call(method: str, url: str, *, body: Optional[bytes] = None, headers: O
             status = int(getattr(r, "status", 200))
             raw = r.read(MAX_REPLY_BYTES + 1)
     except urllib.error.HTTPError as e:
-        code = label = None
+        code = label = gate = None
         retry_after = None
         try:
             ra = float((e.headers or {}).get("Retry-After") or "")
@@ -1287,13 +1288,15 @@ def http_call(method: str, url: str, *, body: Optional[bytes] = None, headers: O
                 code = err["error"]
             if isinstance(err, dict) and isinstance(err.get("account_label"), str):
                 label = _clean_label(err["account_label"])
+            if isinstance(err, dict):
+                gate = clean_gate(err.get("gate_version"))
         except Exception:
             pass
         try:
             e.close()
         except Exception:
             pass
-        raise HttpStatus(int(e.code), code, retry_after, label)
+        raise HttpStatus(int(e.code), code, retry_after, label, gate)
     if not 200 <= status < 300:
         raise HttpStatus(status)
     if len(raw) > MAX_REPLY_BYTES:
@@ -1366,6 +1369,7 @@ class Server:
         bid = str((reply or {}).get("batch_id") or "") if isinstance(reply, dict) else ""
         if not BATCH_ID_RE.match(bid):
             raise HttpStatus(502)
+        self.gate_version = clean_gate(reply.get("gate_version"))
         return bid
     def progress(self, batch_id: str, stage: str, sessions_done: int, raw_bytes_done: int,
                  bundle_bytes_total: int) -> None:
@@ -1725,6 +1729,47 @@ def read_meta(outbox: str, name: str) -> Dict[str, int]:
         return {"raw_bytes": int(m.get("raw_bytes") or 0), "gz_bytes": int(m.get("gz_bytes") or 0)}
     except Exception:
         return {"raw_bytes": 0, "gz_bytes": 0}
+GATE_RE = re.compile(r"^auth-\d{1,3}(\.\d{1,3}){0,3}$")
+REJECT_NOTE = ".reject"
+def clean_gate(v: Any) -> Optional[str]:
+    return v if isinstance(v, str) and GATE_RE.match(v) else None
+def gate_newer(now: Optional[str], then: Optional[str]) -> bool:
+    if not now:
+        return False
+    if not then:
+        return True
+    key = lambda g: tuple(int(x) for x in g[len("auth-"):].split("."))
+    return key(now) > key(then)
+def _read_note(rdir: str, name: str) -> Optional[Dict[str, Any]]:
+    try:
+        with open(os.path.join(rdir, name + REJECT_NOTE), "r") as fh:
+            m = json.load(fh)
+        return m if isinstance(m, dict) else None
+    except Exception:
+        return None
+def note_rejected(rdir: str, name: str, code: Optional[str], gate: Optional[str]) -> None:
+    old = _read_note(rdir, name) or {}
+    write_atomic(os.path.join(rdir, name + REJECT_NOTE),
+                 json.dumps({"code": code, "gate": gate, "retried": bool(old.get("retried"))}).encode("utf-8"))
+def retry_candidates(rdir: str, gate: Optional[str]) -> List[str]:
+    if not gate:
+        return []
+    try:
+        names = sorted(f for f in os.listdir(rdir) if f.endswith(".json"))
+    except OSError:
+        return []
+    out = []
+    for name in names:
+        note = _read_note(rdir, name)
+        if note is not None and (note.get("retried") or note.get("code") != "not_accepted"):
+            continue
+        if not gate_newer(gate, (note or {}).get("gate")):
+            continue
+        write_atomic(os.path.join(rdir, name + REJECT_NOTE),
+                     json.dumps({"code": (note or {}).get("code"), "gate": (note or {}).get("gate"),
+                                 "retried": True}).encode("utf-8"))
+        out.append(name)
+    return out
 def outbox_files(outbox: str) -> List[str]:
     try:
         return sorted(f for f in os.listdir(outbox) if f.endswith(".json"))
@@ -1791,6 +1836,21 @@ class Delivery:
         with self.lock:
             if not self.res["stopped"]:
                 self.res["stopped"] = why
+    def retry_rejected(self, gate: Optional[str]) -> int:
+        rdir = os.path.join(self.ddir, "rejected")
+        n = 0
+        for name in retry_candidates(rdir, gate):
+            try:
+                os.makedirs(self.outbox, mode=0o700, exist_ok=True)
+                shutil.move(os.path.join(rdir, name), os.path.join(self.outbox, name))
+            except OSError:
+                log_exc("rejected retry move")
+                continue
+            self.submit(name, os.path.getsize(os.path.join(self.outbox, name)))
+            n += 1
+        if n:
+            log.info("sending %d refused bundle(s) again: the site's checks changed since", n)
+        return n
     def _reopen(self, closed: str) -> str:
         with self.lock:
             if self.batch_id == closed:
@@ -1862,6 +1922,7 @@ class Delivery:
             os.makedirs(rdir, mode=0o700, exist_ok=True)
             try:
                 shutil.move(p, os.path.join(rdir, name))
+                note_rejected(rdir, name, e.code, e.gate)
             except OSError:
                 log_exc("reject move")
             _remove_quiet(_meta_path(self.outbox, name))
@@ -2856,6 +2917,7 @@ def run_once(ddir: str, args: argparse.Namespace, trigger: str, server: Optional
         prog = Progress(server, batch_id)
         if server is not None and batch_id is not None:
             delivery = Delivery(ddir, server, batch_id, prog, sessions_total, raw_total)
+            delivery.retry_rejected(getattr(server, "gate_version", None))
         done = left_new + sent_before
         raw_done = left_raw + sent_raw
         gz_total = sum(m["gz_bytes"] for m in left_meta.values())
