@@ -13,7 +13,7 @@ export.
 
 ## Install
 
-On the Hours AI site (https://hours-web.onrender.com), tick the box on the start page and click "Get my score". The page
+On the Hours AI site (https://hoursrecap.com), tick the box on the start page and click "Get my score". The page
 gives you one line. Paste it into a terminal and press Enter. It adds this plugin to Claude Code
 (`claude plugin marketplace add clawdaddy6767-png/hours-plugin`), installs it and connects this computer to your Hours AI
 account. On a computer without Claude Code, the same line runs the collector directly.
