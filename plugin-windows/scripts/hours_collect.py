@@ -1809,10 +1809,33 @@ def skill_counts(session) -> Dict[str, int]:
             counts[n] = counts.get(n, 0) + 1
     return counts
 PERMANENT_REJECT = {400, 413, 415, 422}
-BUNDLE_GZ_CAP = 15 * 1024 * 1024
+BUNDLE_GZ_CAP = 31 * 1024 * 1024
+TOO_BIG_FILE = "too_big.json"
+OLD_CAP_RAW_FLOOR = 300 << 20
 SECURITY_STOPS = ("token_refused", "redirect_refused", "origin_mismatch")
 def too_big_for_site(gz_bytes: int) -> bool:
     return gz_bytes > BUNDLE_GZ_CAP
+def load_too_big(ddir: str, state: "State", cands: Dict[str, "Candidate"]) -> set:
+    try:
+        with open(os.path.join(ddir, TOO_BIG_FILE), "r") as fh:
+            rec = json.load(fh)
+        cap, keys = int(rec["cap"]), set(str(k) for k in rec["keys"])
+    except Exception:
+        cap, keys = 0, set()
+    if cap == BUNDLE_GZ_CAP:
+        return keys
+    for key, c in cands.items():
+        if key in keys or (not cap and c.raw_bytes >= OLD_CAP_RAW_FLOOR):
+            prev = state.get(key)
+            if prev:
+                state.mark_seen(key, "")
+    save_too_big(ddir, set())
+    return set()
+def save_too_big(ddir: str, keys: set) -> None:
+    try:
+        write_atomic(os.path.join(ddir, TOO_BIG_FILE), _json_body({"cap": BUNDLE_GZ_CAP, "keys": sorted(keys)}))
+    except OSError:
+        log_exc("too_big note")
 class Delivery:
     def __init__(self, ddir: str, server: Server, batch_id: str, prog: Progress, sessions_total: int,
                  raw_total: int) -> None:
@@ -2871,6 +2894,7 @@ def run_once(ddir: str, args: argparse.Namespace, trigger: str, server: Optional
         summary["skipped_icloud"] = EVICTED["sessions"]
         if EVICTED["sessions"]:
             log.info("%d session(s) skipped: their files are in iCloud only", EVICTED["sessions"])
+        too_big = load_too_big(ddir, state, cands)
         picked = select(cands, state, sessions=args.sessions, hook_event=args.hook,
                         hook_session=args.hook_session, hook_transcript=args.hook_transcript,
                         hook_tool=args.tool)
@@ -2955,7 +2979,10 @@ def run_once(ddir: str, args: argparse.Namespace, trigger: str, server: Optional
                 gz_bytes = len(gzip.compress(data, compresslevel=6, mtime=0))
                 if too_big_for_site(gz_bytes):
                     state.mark_seen(c.key, c.signature)
-                    summary["skipped_too_big"] += 1
+                    if c.key not in too_big:
+                        too_big.add(c.key)
+                        save_too_big(ddir, too_big)
+                        summary["skipped_too_big"] += 1
                     log.error("session %s skipped: its bundle is %s compressed, over the site's %s limit",
                               c.label, human_bytes(gz_bytes), human_bytes(BUNDLE_GZ_CAP))
                     continue
