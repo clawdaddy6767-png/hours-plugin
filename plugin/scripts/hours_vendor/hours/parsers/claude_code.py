@@ -11,6 +11,9 @@ from ._lines import tool_lines
 DEFAULT_ROOT = os.path.expanduser("~/.claude/projects")
 DEFAULT_TOOL_RESULT_CHARS = 4000
 _CMD_NAME_RE = re.compile(r"<command-name>(.*?)</command-name>", re.S)
+from ._common import strip_app_wrappers
+def _app_message(t: str) -> bool:
+    return bool((t or "").strip()) and not strip_app_wrappers(t).strip()
 _CMD_ARGS_RE = re.compile(r"<command-args>(.*?)</command-args>", re.S)
 _BASH_INPUT_RE = re.compile(r"<bash-input>(.*?)</bash-input>", re.S)
 _REJECT_PREFIXES = (
@@ -381,6 +384,8 @@ class _FileParser:
         text = _text_of(content)
         images = [b for b in (blocks or []) if isinstance(b, dict) and b.get("type") in ("image", "document")]
         kind, role = self._classify_user_text(rec, text)
+        if kind == "prompt":
+            text = strip_app_wrappers(text)
         turn = self._base_turn(rec, rec.get("uuid") or "", role, kind)
         turn.message_id = rec.get("promptId")
         if kind == "command":
@@ -434,6 +439,8 @@ class _FileParser:
             return "notification", "system"
         if t.startswith("This session is being continued from a previous conversation"):
             return "compaction", "system"
+        if _app_message(t):
+            return "notification", "system"
         return "prompt", "user"
     def _on_tool_results(self, rec: Dict[str, Any], target: Session, blocks: List[Dict[str, Any]]) -> None:
         tur = rec.get("toolUseResult")
@@ -499,6 +506,8 @@ class _FileParser:
                 kind, role = "notification", "system"
             else:
                 kind, role = self._classify_user_text({}, text)
+                if kind == "prompt":
+                    text = strip_app_wrappers(text)
             turn = self._base_turn(rec, uid, role, kind)
             self._set_text(turn, text, None if kind == "prompt" else 2000)
             turn.extra["queued"] = True

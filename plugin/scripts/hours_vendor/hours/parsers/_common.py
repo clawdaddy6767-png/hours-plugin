@@ -285,3 +285,34 @@ def encode_project_dir(cwd: Optional[str]) -> Optional[str]:
 def bump(counter: Dict[str, int], key: Any, n: int = 1) -> None:
     k = str(key)
     counter[k] = counter.get(k, 0) + n
+_APP_TAGS = ("system-reminder|side-sessions-event|cross-session-message|ci-monitor-event|task-notification|"
+             "scheduled-task|ide_opened_file|ide_selection|artifact-view-context|"
+             "codex_internal_context|in-app-browser-context|heartbeat|recommended_plugins|realtime_delegation|"
+             "external_browser_tabs|external_codex_apps_[\\w-]*|"
+             "timestamp|system_notification")
+_APP_WRAP_RE = re.compile(r"\s*(?:<(" + _APP_TAGS + r")\b[^>]*>.*?</\1>|\[SYSTEM NOTIFICATION[^\]]*\][^\n]*)", re.S)
+def strip_app_wrappers(t: str) -> str:
+    s = (t or "").lstrip()
+    if not (s.startswith("[SYSTEM NOTIFICATION") or re.match(r"<(?:" + _APP_TAGS + r")\b", s)):
+        return t
+    n = 0
+    while n < 50:
+        m = _APP_WRAP_RE.match(s)
+        if not m or not m.group(0):
+            break
+        s, n = s[m.end():], n + 1
+    s = s.lstrip()
+    m = re.match(r"<(" + _APP_TAGS + r")\b", s)
+    if m and ("</" + m.group(1) + ">") not in s:
+        return ""
+    return s if n else t
+_ANY_BLOCK_RE = re.compile(r"\s*<([A-Za-z][\w:.-]*)\b[^>]*>.*?</\1\s*>", re.S)
+def typed_text(t: str) -> str:
+    s = strip_app_wrappers(t or "")
+    n = 0
+    while n < 20:
+        m = _ANY_BLOCK_RE.match(s)
+        if not m:
+            break
+        s, n = s[m.end():], n + 1
+    return s.strip()

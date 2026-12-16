@@ -1,4 +1,5 @@
 from __future__ import annotations
+from hours.parsers._common import typed_text
 import difflib
 import hashlib
 import os
@@ -457,7 +458,7 @@ def compute(turns: List[Turn], id_of: Dict[str, str], session: Session,
                 corr.append({"turn": ctx.rid(t), "cue": cue.group(1).lower() if cue else "short",
                              "text": cut_head(scrub(text) or "", 100)})
         if prev_prompt is not None and not state_changed:
-            a, b = _norm_ws(prev_prompt.text or ""), _norm_ws(text)
+            a, b = _norm_ws(typed_text(prev_prompt.text or "")), _norm_ws(typed_text(text))
             if len(a.split()) >= 6 and len(b.split()) >= 6 and not _is_approval(a) and not _is_approval(b):
                 r = _ratio_at_least(a, b, 0.85)
                 if r is not None:

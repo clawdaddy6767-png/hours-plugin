@@ -7,7 +7,7 @@ from ..model import (CODEX_LIMIT_REACHED, CODEX_PAID_PLANS, Attachment, Session,
                      codex_usage_limit_error, codex_window_key, parse_ts)
 from ._lines import code_lines, patch_lines_added, shell_lines
 from . import launched_from as _launched
-from ._common import (DEFAULT_TOOL_RESULT_CHARS, background_requested, as_uuid, bump, encode_project_dir, iter_jsonl, json_size, make_tool,
+from ._common import (DEFAULT_TOOL_RESULT_CHARS, strip_app_wrappers, background_requested, as_uuid, bump, encode_project_dir, iter_jsonl, json_size, make_tool,
                       open_binary, parse_args, set_command, set_text, ZstdUnavailable)
 SOURCE = "codex"
 FILE_RE = re.compile(r"^rollout-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})-"
@@ -285,6 +285,13 @@ class _Parser:
             role = p.get("role") or ("assistant" if it != "message" else "")
             text, atts = _content_text(p.get("content") if p.get("content") is not None else p.get("message"))
             if role == "user":
+                typed = strip_app_wrappers(text)
+                if typed is not text and not typed.strip():
+                    t = self.turn("system", "meta", ts)
+                    t.char_count = len(text)
+                    t.extra["injected"] = True
+                    return
+                text = typed
                 s = text.lstrip()
                 if s.startswith(SHELL_PREFIX):
                     t = self.turn("user", "shell", ts, re.sub(r"</?user_shell_command>", "", s).strip())

@@ -11,15 +11,18 @@ from typing import IO, Any, Callable, Dict, Iterator, List, Optional, Sequence, 
 from ..model import Attachment, Session, Turn, parse_ts
 from ._common import bump, html_to_text, set_text, stable_uuid
 SOURCE = "gemini_app"
+NO_ACTIVITY = "gemini_no_activity"
+NO_CHATS = "gemini_no_chats"
 PROMPT_PREFIXES = ("Prompted ", "送信したメッセージ: ", "送信したメッセージ:", "Prompt: ")
 SKIP_PREFIXES = ("Cleared ", "Created Gemini Canvas titled ", "Added chat from link: ", "Deleted ", "Used Gemini Apps",
                  "Visited ", "Shared ")
 BRANCH_PREFIX = "Branched "
 GAP = timedelta(minutes=30)
 CONV_LINK_RE = re.compile(r"gemini\.google\.com/(?:u/\d+/)?app/(?:c/)?([A-Za-z0-9_-]{6,})")
-_TZ = {"PST": -8, "PDT": -7, "MST": -7, "MDT": -6, "CST": -6, "CDT": -5, "EST": -5, "EDT": -4, "UTC": 0, "GMT": 0,
+_TZ = {"CET": 1, "CEST": 2, "EET": 2, "EEST": 3, "WET": 0, "WEST": 1, "BST": 1, "AEST": 10, "AEDT": 11, "JST": 9,
+       "KST": 9, "PST": -8, "PDT": -7, "MST": -7, "MDT": -6, "CST": -6, "CDT": -5, "EST": -5, "EDT": -4, "UTC": 0, "GMT": 0,
        "AKST": -9, "AKDT": -8, "HST": -10}
-_DATE_RE = re.compile(r"([A-Z][a-z]{2,8}\.? \d{1,2}, \d{4}, \d{1,2}:\d{2}:\d{2}\s?[AP]M)\s*([A-Z]{2,5})?")
+_DATE_RE = re.compile(r"([A-Z][a-z]{2,8}\.? \d{1,2}, \d{4}, \d{1,2}:\d{2}:\d{2}\s?[AP]M)\s*([A-Z]{2,5}(?:[+-]\d{1,2}(?::\d{2})?)?)?")
 @dataclass
 class TakeoutBundle:
     sessions: List[Session] = field(default_factory=list)
@@ -28,12 +31,20 @@ class TakeoutBundle:
     records: int = 0
     skipped: Dict[str, int] = field(default_factory=dict)
     gems_only: bool = False
+    reason: Optional[str] = None
+    activity_files: int = 0
+    prompts_without_reply: int = 0
 def is_gemini_activity(name: str) -> bool:
     parts = name.replace("\\", "/").split("/")
     base = parts[-1].lower()
-    if base not in ("myactivity.json", "myactivity.html"):
+    if not base.endswith((".json", ".html")) or len(parts) < 2:
         return False
-    return any("gemini" in p.lower() for p in parts[:-1])
+    parent = parts[-2].lower()
+    if "gemini" not in parent or parent == "gemini":
+        return False
+    if base in ("myactivity.json", "myactivity.html"):
+        return True
+    return not base.startswith(".") and base not in ("skills.html",)
 def is_gems_file(name: str) -> bool:
     parts = name.replace("\\", "/").split("/")
     return any(p.lower() == "gemini" for p in parts[:-1]) and "myactivity" not in parts[-1].lower()
@@ -112,6 +123,14 @@ def record_from_json(rec: Dict[str, Any]) -> Tuple[Optional[_Rec], str]:
             prompt, kind = _maybe_json_text(u["request"]), "prompt"
         if reply is None and u.get("response") is not None:
             reply = _maybe_json_text(u["response"]) or None
+    if kind is None and str(rec.get("title") or "").startswith("Used Gemini Apps"):
+        subs = [str(x.get("name") or x.get("value") or "").strip() for x in rec.get("subtitles") or []
+                if isinstance(x, dict)]
+        subs = [x for x in subs if x]
+        if subs:
+            prompt, kind = subs[0], "prompt"
+            if reply is None and len(subs) > 1:
+                reply = "\n".join(subs[1:])
     if kind is None:
         return None, "non_chat"
     if kind == "unknown":
@@ -136,12 +155,14 @@ class _CellParser(HTMLParser):
         if tag == "div":
             self.depth += 1
             if "outer-cell" in cls and self.cur is None:
-                self.cur = {"header": "", "contents": [], "links": []}
+                self.cur = {"header": "", "contents": [], "links": [], "imgs": 0}
                 self.outer_depth = self.depth
             elif self.cur is not None and self.cell is None and ("header-cell" in cls or "content-cell" in cls):
                 self.cell = "header" if "header-cell" in cls else "content"
                 self.cell_depth = self.depth
                 self.buf = []
+        elif tag == "img" and self.cur is not None and self.cell == "content":
+            self.cur["imgs"] += 1
         elif tag == "a" and self.cur is not None:
             href = dict(attrs).get("href")
             if href:
@@ -151,6 +172,8 @@ class _CellParser(HTMLParser):
     def handle_startendtag(self, tag: str, attrs: Any) -> None:
         if self.cell is not None and tag == "br":
             self.buf.append("\n")
+        elif tag == "img" and self.cur is not None and self.cell == "content":
+            self.cur["imgs"] += 1
     def handle_endtag(self, tag: str) -> None:
         if tag != "div":
             if self.cell is not None and tag == "p":
@@ -186,6 +209,11 @@ def _parse_html_time(s: str) -> Tuple[Optional[datetime], bool]:
     if d is None:
         return None, True
     tz = m.group(2)
+    mo = re.fullmatch(r"(?:GMT|UTC)([+-])(\d{1,2})(?::(\d{2}))?", tz or "")
+    if mo:
+        off = int(mo.group(2)) * 60 + int(mo.group(3) or 0)
+        off = -off if mo.group(1) == "-" else off
+        return d.replace(tzinfo=timezone(timedelta(minutes=off))).astimezone(timezone.utc), False
     if tz in _TZ:
         return d.replace(tzinfo=timezone(timedelta(hours=_TZ[tz]))).astimezone(timezone.utc), False
     return d.replace(tzinfo=timezone.utc), True
@@ -222,7 +250,8 @@ def records_from_html(text: str) -> Iterator[Tuple[Optional[_Rec], str]]:
             if mm:
                 conv = mm.group(1)
                 break
-        yield _Rec(ts, prompt.strip(), reply, conv, branched=(kind == "branched"), tz_unknown=tz_unknown), "prompt"
+        yield _Rec(ts, prompt.strip(), reply, conv, attachments=b.get("imgs", 0),
+                    branched=(kind == "branched"), tz_unknown=tz_unknown), "prompt"
 def records_to_sessions(recs: List[_Rec], *, keep_text: bool = True) -> List[Session]:
     recs = sorted(recs, key=lambda r: (r.ts is None, r.ts.timestamp() if r.ts else 0.0))
     groups: List[Tuple[str, List[_Rec], bool]] = []
@@ -271,7 +300,15 @@ def records_to_sessions(recs: List[_Rec], *, keep_text: bool = True) -> List[Ses
     out.sort(key=lambda s: (s.started_at is None, s.started_at.timestamp() if s.started_at else 0.0))
     return out
 Opener = Callable[[], IO[bytes]]
-def _members(path: str, warnings: List[str]) -> Iterator[Tuple[str, Opener]]:
+MAX_NESTED = 2
+NESTED_CAP = 2 * 1024 ** 3
+def _is_nested_takeout(name: str) -> bool:
+    parts = name.replace("\\", "/").split("/")
+    base = parts[-1].lower()
+    if not base.endswith((".zip", ".tgz", ".tar.gz")):
+        return False
+    return not any(p.lower() == "gemini" for p in parts[:-1]) and "takeout" in base
+def _members(path: str, warnings: List[str], depth: int = 0) -> Iterator[Tuple[str, Opener]]:
     if os.path.isdir(path):
         for dirpath, _dirs, files in os.walk(path):
             for fn in sorted(files):
@@ -279,22 +316,46 @@ def _members(path: str, warnings: List[str]) -> Iterator[Tuple[str, Opener]]:
                 yield os.path.relpath(full, path), (lambda p=full: open(p, "rb"))
         return
     if zipfile.is_zipfile(path):
-        with zipfile.ZipFile(path) as zf:
-            for name in zf.namelist():
-                if not name.endswith("/"):
+        try:
+            with zipfile.ZipFile(path) as zf:
+                for info in zf.infolist():
+                    name = info.filename
+                    if name.endswith("/"):
+                        continue
+                    if depth < MAX_NESTED and _is_nested_takeout(name) and info.file_size <= NESTED_CAP:
+                        yield from _nested(zf.read(name), name, warnings, depth)
+                        continue
                     yield name, (lambda z=zf, n=name: z.open(n))
+        except (zipfile.BadZipFile, OSError):
+            warnings.append("bad zip")
         return
     if os.path.isfile(path) and tarfile.is_tarfile(path):
-        with tarfile.open(path) as tf:
-            for m in tf.getmembers():
-                if m.isfile():
-                    yield m.name, (lambda t=tf, mm=m: t.extractfile(mm))
+        try:
+            with tarfile.open(path) as tf:
+                for m in tf.getmembers():
+                    if m.isfile():
+                        yield m.name, (lambda t=tf, mm=m: t.extractfile(mm))
+        except (tarfile.TarError, OSError, EOFError):
+            warnings.append("bad tar")
         return
     if os.path.isfile(path):
         ext = ".html" if path.lower().endswith((".html", ".htm")) else ".json"
         yield "Gemini Apps/MyActivity" + ext, (lambda p=path: open(p, "rb"))
         return
     warnings.append("input not found")
+def _nested(data: bytes, name: str, warnings: List[str], depth: int) -> Iterator[Tuple[str, Opener]]:
+    import io
+    import tempfile
+    with tempfile.NamedTemporaryFile(suffix=os.path.splitext(name)[1] or ".zip") as tmp:
+        tmp.write(data)
+        tmp.flush()
+        for n, op in _members(tmp.name, warnings, depth + 1):
+            fh = op()
+            try:
+                blob = fh.read()
+            finally:
+                fh.close()
+            yield n, (lambda b=blob: io.BytesIO(b))
 def parse_activity_file(name: str, data: bytes, bundle: TakeoutBundle) -> List[_Rec]:
     recs: List[_Rec] = []
     text = data.decode("utf-8-sig", "replace")
@@ -326,9 +387,10 @@ def parse_takeout(paths: Union[str, Sequence[str]], *, keep_text: bool = True) -
     if isinstance(paths, (str, os.PathLike)):
         paths = [str(paths)]
     bundle = TakeoutBundle()
-    found: Dict[str, Tuple[str, bytes]] = {}
+    recs: List[_Rec] = []
     gems = False
     for p in paths:
+        found: Dict[str, Tuple[str, bytes]] = {}
         for name, opener in _members(str(p), bundle.warnings):
             bundle.files_seen.append(name)
             if is_gemini_activity(name):
@@ -342,11 +404,22 @@ def parse_takeout(paths: Union[str, Sequence[str]], *, keep_text: bool = True) -
                         fh.close()
             elif is_gems_file(name):
                 gems = True
-    recs: List[_Rec] = []
-    for _folder, (name, data) in sorted(found.items()):
-        recs.extend(parse_activity_file(name, data, bundle))
-    bundle.gems_only = gems and not found
-    bundle.sessions = records_to_sessions(recs, keep_text=keep_text)
+        for _folder, (name, data) in sorted(found.items()):
+            bundle.activity_files += 1
+            recs.extend(parse_activity_file(name, data, bundle))
+    seen = set()
+    uniq: List[_Rec] = []
+    for r in recs:
+        key = (r.ts.isoformat() if r.ts else "", r.prompt)
+        if r.ts and key in seen:
+            continue
+        seen.add(key)
+        uniq.append(r)
+    bundle.prompts_without_reply = sum(1 for r in uniq if not r.reply)
+    bundle.gems_only = gems and bundle.activity_files == 0
+    bundle.sessions = records_to_sessions(uniq, keep_text=keep_text)
+    if not bundle.sessions:
+        bundle.reason = NO_CHATS if bundle.activity_files else NO_ACTIVITY
     return bundle
 __all__ = ["parse_takeout", "parse_activity_file", "records_to_sessions", "record_from_json", "records_from_html",
-           "is_gemini_activity", "is_gems_file", "TakeoutBundle", "SOURCE"]
+           "is_gemini_activity", "is_gems_file", "TakeoutBundle", "SOURCE", "NO_ACTIVITY", "NO_CHATS"]
