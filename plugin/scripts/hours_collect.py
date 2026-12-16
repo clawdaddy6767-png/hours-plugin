@@ -3421,8 +3421,8 @@ def cmd_line(args: argparse.Namespace) -> int:
         log.info("paired from the install line; no sessions found, no first pass")
     else:
         spawn_pass(ddir, line_tty())
-        print("Hours AI: removing passwords and keys, then sending, in the background. A problem shows here and on the "
-              "Hours AI page.")
+        print("Hours AI: sending %s in the background. You can close this window."
+              % _plural(_PAIR_FOUND["sessions_found"], "session", "sessions"))
     if args.tool == "claude_code":
         print(STOP_HINT)
     try:
@@ -3430,7 +3430,7 @@ def cmd_line(args: argparse.Namespace) -> int:
     except Exception:
         log_exc("tool hooks")
     if _PAIR_FOUND.get("sessions_found"):
-        print("Go back to %s." % (normalize_site(site) or site))
+        print("Done here. Watch your score at %s." % (normalize_site(site) or site))
     return 0
 def confirm_device(ddir: str) -> Optional[Dict[str, Any]]:
     dev = load_device(ddir)
