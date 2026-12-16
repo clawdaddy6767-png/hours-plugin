@@ -832,10 +832,12 @@ def _json_keys(path: str) -> Optional[Dict[str, Any]]:
         return doc if isinstance(doc, dict) else None
     except (OSError, ValueError):
         return None
+def _skill_dirs(sk: str) -> List[str]:
+    return _names(n for n in _listdir(sk) if not n.startswith(".") and os.path.isfile(os.path.join(sk, n, "SKILL.md")))
 def _claude_dir_names(base: str) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     sk = os.path.join(base, "skills")
-    out["skills"] = _names(n for n in _listdir(sk) if os.path.isfile(os.path.join(sk, n, "SKILL.md")))
+    out["skills"] = _skill_dirs(sk)
     cmd = os.path.join(base, "commands")
     cmds: List[str] = []
     for n in _listdir(cmd):
@@ -877,6 +879,8 @@ def _scope(tool: str, scope: str, base: str) -> Dict[str, Any]:
         return d
     if scope == "project":
         d = _claude_dir_names(os.path.join(base, ".claude")) if tool == "claude_code" else {}
+        if tool == "codex":
+            d["skills"] = _skill_dirs(os.path.join(base, ".codex", "skills"))
         d["instruction_files"] = [os.path.basename(f) if f.endswith(".md") and os.sep not in f else
                                   f.replace(os.sep, "/") for f in PROJECT_INSTRUCTION_FILES
                                   if os.path.isfile(os.path.join(base, f))]
@@ -885,7 +889,8 @@ def _scope(tool: str, scope: str, base: str) -> Dict[str, Any]:
         return d
     if tool == "codex":
         d = {"instruction_files": [f for f in ("AGENTS.md",) if os.path.isfile(os.path.join(base, f))],
-             "commands": _names(n for n in _listdir(os.path.join(base, "prompts")) if n.endswith(".md"))}
+             "commands": _names(n for n in _listdir(os.path.join(base, "prompts")) if n.endswith(".md")),
+             "skills": _skill_dirs(os.path.join(base, "skills"))}
         try:
             with open(os.path.join(base, "config.toml"), "r", encoding="utf-8") as fh:
                 txt = fh.read(CONFIG_FILE_BYTES)
