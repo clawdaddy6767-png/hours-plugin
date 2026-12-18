@@ -326,6 +326,8 @@ class _FileParser:
                     turn.extra["sandbox_disabled"] = True
                 if isinstance(inp, dict) and inp.get("run_in_background") is True:
                     turn.extra["background"] = True
+                if isinstance(inp, dict) and isinstance(inp.get("timeout"), (int, float)) and inp["timeout"] > 0:
+                    turn.extra["timeout_s"] = min(float(inp["timeout"]) / 1000.0, 3600.0)
                 if isinstance(inp, dict) and name.lower() in ("agent", "task") and inp.get("model"):
                     turn.extra["agent_model"] = str(inp.get("model"))[:40]
                 if btype == "server_tool_use":

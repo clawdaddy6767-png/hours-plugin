@@ -140,12 +140,10 @@ class Session:
         return None
     def active_time(self, idle_cutoff: timedelta = timedelta(minutes=5), recursive: bool = False) -> timedelta:
         ts = self.timestamps(recursive)
-        total = timedelta(0)
-        for a, b in zip(ts, ts[1:]):
-            gap = b - a
-            if gap <= idle_cutoff:
-                total += gap
-        return total
+        parts: List[Tuple[datetime, datetime]] = [(a, b) for a, b in zip(ts, ts[1:]) if b - a <= idle_cutoff]
+        if not recursive:
+            parts += work_bridges(self.turns, idle_cutoff)
+        return interval_length(parts)
     def token_totals(self, recursive: bool = True) -> Tokens:
         tot = Tokens()
         for t in self.iter_turns(recursive):
@@ -498,7 +496,9 @@ def compute_signals(session: Session, idle_cutoff: timedelta = timedelta(minutes
         "background_launches": sum(1 for t in main if t.kind == "tool_call" and t.tool and (
             t.extra.get("background") or (t.tool.name or "").lower() in _BACKGROUND_NAMES)),
         "queued_prompts": sum(1 for t in main if t.is_human_input and t.extra.get("queued")),
-        "active_spans": active_spans([t.timestamp for t in main if t.timestamp and not t.is_sidechain]),
+        "active_spans": active_spans([t.timestamp for t in main if t.timestamp and not t.is_sidechain],
+                                     bridges=work_bridges(main, idle_cutoff)),
+        "work_bridges": [[_utc_iso(a), _utc_iso(b)] for a, b in work_bridges(main, idle_cutoff)][-MAX_SPANS:],
         "lines_added": session_lines_added(session),
         "images_generated": session_images_generated(session),
         **(session_phrase_counts(session) or {"please_thanks": None, "absolutely_right": None, "told_wrong": None}),
@@ -576,7 +576,55 @@ def session_estimate(session: "Session", earlier_chats: int = 0) -> Optional[Dic
 _BACKGROUND_NAMES = {"monitor", "schedulewakeup", "croncreate", "taskcreate", "remotetrigger"}
 SPAN_IDLE = timedelta(minutes=5)
 MAX_SPANS = 200
-def active_spans(stamps: List[datetime], idle: timedelta = SPAN_IDLE) -> List[List[str]]:
+def _utc_iso(d: datetime) -> str:
+    return d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def merge_intervals(parts: Iterable[Tuple[datetime, datetime]]) -> List[List[datetime]]:
+    out: List[List[datetime]] = []
+    for a, b in sorted(parts):
+        if out and a <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+def interval_length(parts: Iterable[Tuple[datetime, datetime]]) -> timedelta:
+    return sum((b - a for a, b in merge_intervals(parts)), timedelta(0))
+NO_PROMPT_MODES = frozenset({"auto", "bypassPermissions", "dontAsk", "never"})
+ASKS_PERSON_TOOLS = frozenset({"askuserquestion", "exitplanmode", "enterplanmode", "request_user_input"})
+SHELL_DEFAULT_TIMEOUT_S = 120.0
+OTHER_TOOL_LIMIT_S = 600.0
+BRIDGE_SLACK_S = 30.0
+def work_bridges(turns: Iterable["Turn"], idle: timedelta = SPAN_IDLE) -> List[Tuple[datetime, datetime]]:
+    main = sorted((t for t in turns if t.timestamp and not t.is_sidechain), key=lambda t: t.timestamp)
+    results = {t.tool.id: t for t in main if t.kind == "tool_result" and t.tool and t.tool.id}
+    out: List[Tuple[datetime, datetime]] = []
+    mode: Optional[str] = None
+    for t in main:
+        mode = t.permission_mode or mode
+        if t.kind != "tool_call" or not t.tool or not t.tool.id or t.extra.get("background"):
+            continue
+        if (t.permission_mode or mode) not in NO_PROMPT_MODES or (t.tool.name or "").lower() in ASKS_PERSON_TOOLS:
+            continue
+        r = results.get(t.tool.id)
+        if r is None or r.tool.is_rejected:
+            continue
+        run = (r.timestamp - t.timestamp).total_seconds()
+        if run <= idle.total_seconds():
+            continue
+        if t.tool.category == "shell":
+            limit = float(t.extra.get("timeout_s") or SHELL_DEFAULT_TIMEOUT_S) + BRIDGE_SLACK_S
+        elif t.tool.category == "agent":
+            ms = r.extra.get("agent_totalDurationMs")
+            if not isinstance(ms, (int, float)) or isinstance(ms, bool) or ms <= 0:
+                continue
+            limit = ms / 1000.0 + BRIDGE_SLACK_S
+        else:
+            limit = OTHER_TOOL_LIMIT_S
+        credit = min(run, limit)
+        if credit > idle.total_seconds():
+            out.append((t.timestamp, t.timestamp + timedelta(seconds=credit)))
+    return out
+def active_spans(stamps: List[datetime], idle: timedelta = SPAN_IDLE,
+                 bridges: Iterable[Tuple[datetime, datetime]] = ()) -> List[List[str]]:
     ts = sorted(stamps)
     out: List[List[datetime]] = []
     for t in ts:
@@ -584,6 +632,5 @@ def active_spans(stamps: List[datetime], idle: timedelta = SPAN_IDLE) -> List[Li
             out[-1][1] = t
         else:
             out.append([t, t])
-    iso = [[a.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            b.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")] for a, b in out]
-    return iso[-MAX_SPANS:]
+    merged = merge_intervals([(a, b) for a, b in out] + list(bridges))
+    return [[_utc_iso(a), _utc_iso(b)] for a, b in merged][-MAX_SPANS:]

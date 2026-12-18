@@ -1403,6 +1403,9 @@ class Server:
         return reply if isinstance(reply, dict) else {}
     def cc_history(self, body: Dict[str, Any]) -> None:
         self._send("POST", self.url("/api/v1/devices/history"), _json_body(body), retries=0, timeout=PROGRESS_TIMEOUT)
+    def work_bridges(self, items: List[Dict[str, Any]]) -> Any:
+        return self._send("POST", self.url("/api/v1/devices/work-bridges"), _json_body({"items": items}), retries=0,
+                          timeout=PROGRESS_TIMEOUT)
     def full_start(self, body: Dict[str, Any]) -> Any:
         return self._send("POST", self.url("/api/v1/full/start"), _json_body(body), timeout=FULL_TIMEOUT)
     def full_part(self, upload_id: str, n: int, data: bytes, sha256: str) -> None:
@@ -1697,6 +1700,59 @@ def ensure_auto_update(settings_path: Optional[str] = None, known_path: Optional
     except Exception:
         log_exc("auto update")
         return "skipped"
+WORK_BRIDGES_SENT = "work_bridges_sent.json"
+BRIDGES_RUN_S = 120.0
+BRIDGES_BATCH = 200
+def send_work_bridges(ddir: str, server: "Server", cands: Dict[str, "Candidate"], state: "State",
+                      just_sent: Iterable[str], clock=time.monotonic) -> str:
+    from hours.model import work_bridges as _wb, _utc_iso
+    path = os.path.join(ddir, WORK_BRIDGES_SENT)
+    try:
+        with open(path) as f:
+            mark = json.load(f)
+    except (OSError, ValueError):
+        mark = {}
+    if mark.get("finished"):
+        return "same"
+    done = set(mark.get("done") or [])
+    skip = set(just_sent)
+    start, items, keys, sent = clock(), [], [], 0
+    def flush() -> None:
+        nonlocal items, keys, sent
+        if items:
+            server.work_bridges(items)
+            sent += len(items)
+        done.update(keys)
+        items, keys = [], []
+        write_atomic(path, _json_body({"done": sorted(done)}))
+    try:
+        waiting = [k for k in sorted(cands) if k not in done]
+        for k in waiting:
+            if clock() - start > BRIDGES_RUN_S:
+                flush()
+                return "partial"
+            c = cands[k]
+            prev = state.get(k)
+            keys.append(k)
+            if k in skip or not prev or not prev[2] or c.tool not in ("claude_code", "codex"):
+                continue
+            try:
+                sess = parse_candidate(c)
+            except Exception:
+                continue
+            for s in (sess if isinstance(sess, list) else [sess]):
+                b = _wb(getattr(s, "turns", None) or []) if s is not None else []
+                if b:
+                    items.append({"bundle_id": prev[2], "work_bridges": [[_utc_iso(x), _utc_iso(y)] for x, y in b]})
+                    break
+            if len(items) >= BRIDGES_BATCH:
+                flush()
+        flush()
+        write_atomic(path, _json_body({"finished": True, "sent": sent}))
+        return "sent"
+    except Exception as e:
+        log.info("work bridges not sent: %s", type(e).__name__)
+        return "failed"
 def send_cc_history(ddir: str, server: "Server", now: Optional[float] = None) -> str:
     now = time.time() if now is None else now
     path = os.path.join(ddir, CC_HISTORY_SENT)
@@ -3027,6 +3083,7 @@ def run_once(ddir: str, args: argparse.Namespace, trigger: str, server: Optional
             _start_full_if_waiting(ddir, server, cands, state, args, summary)
             if RUNNING_TOOL[0] == "claude_code":
                 summary["cc_history"] = send_cc_history(ddir, server)
+            summary["work_bridges"] = send_work_bridges(ddir, server, cands, state, {c.key for c in picked})
         if server is not None and RUNNING_TOOL[0] == "claude_code":
             summary["update"] = note_update(ddir, server.ping())
             summary["auto_update"] = ensure_auto_update()

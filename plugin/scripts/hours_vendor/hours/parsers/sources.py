@@ -17,7 +17,7 @@ class SourceInfo:
 SOURCE_TABLE: List[SourceInfo] = [
     SourceInfo("claude_code", "Anthropic", "Claude Code", "transcript",
                "Hours AI plugin for Claude Code (session start/end hooks) plus a scan of this computer; hand upload"),
-    SourceInfo("claude_ai", "Anthropic", "claude.ai", "export",
+    SourceInfo("claude_ai", "Anthropic", "Claude", "export",
                "Upload (Settings > Privacy > Export data)"),
     SourceInfo("grok", "X.AI", "Grok", "export",
                "Upload (grok.com > Settings > Data Controls > Download account data; only prod-grok-backend.json is kept)"),
