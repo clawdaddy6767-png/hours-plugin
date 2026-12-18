@@ -1700,7 +1700,7 @@ def ensure_auto_update(settings_path: Optional[str] = None, known_path: Optional
     except Exception:
         log_exc("auto update")
         return "skipped"
-WORK_BRIDGES_SENT = "work_bridges_sent.json"
+WORK_BRIDGES_SENT = "work_bridges_sent_2.json"
 BRIDGES_RUN_S = 120.0
 BRIDGES_BATCH = 200
 def send_work_bridges(ddir: str, server: "Server", cands: Dict[str, "Candidate"], state: "State",
@@ -1743,7 +1743,7 @@ def send_work_bridges(ddir: str, server: "Server", cands: Dict[str, "Candidate"]
             for s in (sess if isinstance(sess, list) else [sess]):
                 b = _wb(getattr(s, "turns", None) or []) if s is not None else []
                 if b:
-                    items.append({"bundle_id": prev[2], "work_bridges": [[_utc_iso(x), _utc_iso(y)] for x, y in b]})
+                    items.append({"bundle_id": prev[2], "session_id": c.session_id, "work_bridges": [[_utc_iso(x), _utc_iso(y)] for x, y in b]})
                     break
             if len(items) >= BRIDGES_BATCH:
                 flush()
