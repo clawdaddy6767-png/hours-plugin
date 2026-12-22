@@ -8,7 +8,8 @@ REMOVED_KIND = "removed"
 PROSE_LABELS = ("USER", "A")
 _HEALTH_CI = r"|".join([
     r"\bdiagnos(?:ed|is)[ \t]+(?:with|of)\b",
-    r"\b(?:my|your|his|her|their|our)[ \t]+(?:new[ \t]+)?(?:diagnosis|doctor|physician|gp|therapist|psychiatrist|"
+    r"\b(?:my|your|his|her)[ \t]+(?:new[ \t]+)?gp\b",
+    r"\b(?:my|your|his|her|their|our)[ \t]+(?:new[ \t]+)?(?:diagnosis|doctor|physician|therapist|psychiatrist|"
     r"psychologist|counsel(?:l)?or|oncologist|cardiologist|neurologist|dermatologist|gynecologist|ob-?gyn|urologist|"
     r"surgeon|prescriptions?|medications?|meds|symptoms|illness|disease|disorder|surgery|biopsy|"
     r"lab[ \t]+results|blood[ \t]*work|mri|ct[ \t]+scan|x-ray|chemo|therapy|relapse|"
